@@ -237,7 +237,7 @@ const confirmDialog = (title, text, onOk) => modal(title, h("p", {}, text), (clo
 
 /** Rodzaj kosztu wg kategorii głównej: paliwo, eksploatacja bieżąca, naprawy, ulepszenia, zakup. */
 const CLASS_LABEL = { fuel: "Paliwo", running: "Eksploatacja bieżąca", repairs: "Naprawy", upgrades: "Ulepszenia i doposażenie", purchase: "Zakup / sprzedaż auta" };
-const CLASS_COLOR = { fuel: "#1e4e8c", running: "#3f8fd2", repairs: "#c0392b", upgrades: "#b7791f", purchase: "#8e5aa8" };
+const CLASS_COLOR = { fuel: "#e8453c", running: "#3d3d3d", repairs: "#f19a94", upgrades: "#9a9a9a", purchase: "#cfcfcf" };
 function costClass(categoryId, fallback = "running") {
   const m = catById(); const c = m[categoryId];
   const top = c ? (c.parentId || c.id) : null;
@@ -322,7 +322,7 @@ function viewDashboard() {
     const data = groups.map((g) => months.map((m) => costs.filter((c) => monthKey(c.date) === m && (g === "Paliwo" ? c.group === "Paliwo" : c.group !== "Paliwo")).reduce((s, c) => s + c.amount, 0)));
     charts.push(new Chart(chartCanvas, {
       type: "bar",
-      data: { labels: months.map((m) => MONTHS[Number(m.slice(5)) - 1].slice(0, 3)), datasets: groups.map((g, i) => ({ label: g, data: data[i], backgroundColor: i ? "#9db7dc" : "#1e4e8c", stack: "s" })) },
+      data: { labels: months.map((m) => MONTHS[Number(m.slice(5)) - 1].slice(0, 3)), datasets: groups.map((g, i) => ({ label: g, data: data[i], backgroundColor: i ? "#9a9a9a" : "#e8453c", stack: "s" })) },
       options: { maintainAspectRatio: false, plugins: { legend: { position: "bottom" } }, scales: { y: { ticks: { callback: (x) => num(x, 0) + " zł" } } } },
     }));
   });
@@ -354,11 +354,15 @@ function viewExpenses() {
   const ui = (state.ui.expenses ||= { year: "", cat: "", q: "", selected: new Set() });
   const all = forVehicle("expenses");
   const years = [...new Set(all.map((e) => monthKey(e.date).slice(0, 4)))].sort().reverse();
-  const q = ui.q.toLowerCase();
+  const words = ui.q.toLowerCase().split(/\s+/).filter(Boolean);
+  if (ui.refocus) {
+    ui.refocus = false;
+    setTimeout(() => { const el = document.getElementById("expSearch"); if (el) { el.focus(); el.setSelectionRange(ui.caret ?? el.value.length, ui.caret ?? el.value.length); } });
+  }
   const list = all
     .filter((e) => !ui.year || monthKey(e.date).startsWith(ui.year))
     .filter((e) => !ui.cat || e.categoryId === ui.cat || catById()[e.categoryId]?.parentId === ui.cat)
-    .filter((e) => !q || `${e.notes} ${e.vendor} ${catPath(e.categoryId)}`.toLowerCase().includes(q))
+    .filter((e) => { const t = `${e.notes} ${e.vendor} ${catPath(e.categoryId)} ${fmtDate(e.date)} ${plain(e.amount)} ${money(e.amount)}`.toLowerCase(); return words.every((w) => t.includes(w) || t.includes(w.replace(".", ","))); })
     .sort((a, b) => b.date - a.date);
   // zaznaczenie tylko w obrębie widocznych
   for (const id of [...ui.selected]) if (!list.some((e) => e.id === id)) ui.selected.delete(id);
@@ -369,7 +373,11 @@ function viewExpenses() {
       h("option", { value: "" }, "Wszystkie lata"), years.map((y) => h("option", { value: y, selected: y === ui.year }, y))),
     h("select", { onchange: (e) => { ui.cat = e.target.value; render(); } },
       h("option", { value: "" }, "Wszystkie kategorie"), categoryOptions(ui.cat)),
-    h("input", { placeholder: "Szukaj…", value: ui.q, oninput: (e) => { ui.q = e.target.value; }, onchange: () => render(), onkeydown: (e) => { if (e.key === "Enter") render(); } }),
+    h("input", { id: "expSearch", type: "search", placeholder: "Szukaj: opis, sprzedawca, kategoria, kwota…", value: ui.q, style: "min-width:280px",
+      oninput: (e) => {
+        ui.q = e.target.value; ui.caret = e.target.selectionStart;
+        clearTimeout(ui.timer); ui.timer = setTimeout(() => { ui.refocus = true; render(); }, 200);
+      } }),
     h("span", { class: "spacer" }),
     h("span", { class: "muted" }, `${list.length} pozycji · ${money(list.reduce((s, e) => s + e.amount, 0))}`),
     h("button", { class: "btn primary", onclick: () => expenseModal({ vehicleId: V().id, date: todayMs(), categoryId: "", amount: null }) }, "+ Wydatek"),
@@ -912,7 +920,7 @@ function planModal(p) {
 // Statystyki
 // =====================================================================
 
-const PALETTE = ["#1e4e8c", "#3f8fd2", "#8fb9e6", "#1f8a5b", "#7cc4a0", "#b7791f", "#e0b25c", "#8e5aa8", "#c0392b", "#6b7587", "#2d3e57", "#d17a9e"];
+const PALETTE = ["#e8453c", "#3d3d3d", "#f19a94", "#8a8a8a", "#b8322b", "#c9c9c9", "#6b6b6b", "#f6c2be", "#2b2b2b", "#e07a5f", "#a3a3a3", "#7a1f1a"];
 
 function viewStats() {
   const ui = (state.ui.stats ||= { year: String(new Date().getFullYear()) });
@@ -954,8 +962,8 @@ function viewStats() {
     charts.push(new Chart(c3, {
       type: "line",
       data: { labels: sorted.map((f) => fmtDate(f.date)), datasets: [
-        { label: "Spalanie l/100 km", data: sorted.map((f) => cons.per[f.id] ?? null), borderColor: "#1e4e8c", spanGaps: true, yAxisID: "y" },
-        { label: "Cena zł/l", data: sorted.map((f) => f.pricePerLiter), borderColor: "#b7791f", yAxisID: "y1" },
+        { label: "Spalanie l/100 km", data: sorted.map((f) => cons.per[f.id] ?? null), borderColor: "#e8453c", spanGaps: true, yAxisID: "y" },
+        { label: "Cena zł/l", data: sorted.map((f) => f.pricePerLiter), borderColor: "#3d3d3d", yAxisID: "y1" },
       ] },
       options: { maintainAspectRatio: false, plugins: { legend: { position: "bottom" } }, scales: { y: { position: "left" }, y1: { position: "right", grid: { drawOnChartArea: false } } } },
     }));
