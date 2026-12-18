@@ -13,7 +13,7 @@ const fb = initializeApp(firebaseConfig);
 const auth = getAuth(fb);
 const db = getFirestore(fb);
 
-const COLS = ["vehicles", "categories", "fuel", "settlements", "expenses", "allowances", "allowancePlans", "parts", "repairs", "attachments", "importSkip"];
+const COLS = ["reminders", "vehicles", "categories", "fuel", "settlements", "expenses", "allowances", "allowancePlans", "parts", "repairs", "attachments", "importSkip"];
 const state = { uid: null, vehicleId: localStorage.getItem("vehicleId"), view: "dashboard", data: {}, ui: {} };
 COLS.forEach((c) => (state.data[c] = []));
 let unsub = [];
@@ -168,7 +168,7 @@ function overdueMonths() {
 
 const VIEWS = [
   ["dashboard", "Pulpit"], ["expenses", "Wydatki"], ["repairs", "Naprawy"], ["parts", "Części"],
-  ["fuel", "Tankowania"], ["refunds", "Zwroty"], ["allowance", "Ryczałt"], ["stats", "Statystyki"],
+  ["fuel", "Tankowania"], ["refunds", "Zwroty"], ["allowance", "Ryczałt"], ["reminders", "Przypomnienia"], ["stats", "Statystyki"],
 ];
 
 let renderPending = false;
@@ -195,6 +195,7 @@ function render() {
     repairs: forVehicle("repairs").filter((r) => r.draft).length,
     refunds: forVehicle("fuel").filter((f) => f.refundStatus === "pending").length,
     allowance: overdueMonths().length,
+    reminders: reminderList().filter((x) => x.info.state === "overdue" || x.info.state === "soon").length,
   };
   $("#nav").replaceChildren(...VIEWS.map(([id, label]) => h("a", {
     class: state.view === id ? "active" : "", onclick: () => { state.view = id; render(); },
@@ -205,7 +206,7 @@ function render() {
     main.replaceChildren(h("h1", {}, "Brak pojazdu"), h("p", {}, "Dodaj pojazd w aplikacji na telefonie (Więcej → Pojazdy)."));
     return;
   }
-  const fn = { dashboard: viewDashboard, expenses: viewExpenses, repairs: viewRepairs, parts: viewParts, fuel: viewFuel, refunds: viewRefunds, allowance: viewAllowance, stats: viewStats }[state.view];
+  const fn = { dashboard: viewDashboard, expenses: viewExpenses, repairs: viewRepairs, parts: viewParts, fuel: viewFuel, refunds: viewRefunds, allowance: viewAllowance, reminders: viewReminders, stats: viewStats }[state.view];
   main.replaceChildren(...[].concat(fn()));
   main.scrollTop = scroll;
 }
@@ -234,14 +235,53 @@ const confirmDialog = (title, text, onOk) => modal(title, h("p", {}, text), (clo
 // Koszty – wspólne zestawienie wszystkich wydatków pojazdu
 // =====================================================================
 
+/** Rodzaj kosztu wg kategorii głównej: paliwo, eksploatacja bieżąca, naprawy, ulepszenia, zakup. */
+const CLASS_LABEL = { fuel: "Paliwo", running: "Eksploatacja bieżąca", repairs: "Naprawy", upgrades: "Ulepszenia i doposażenie", purchase: "Zakup / sprzedaż auta" };
+const CLASS_COLOR = { fuel: "#1e4e8c", running: "#3f8fd2", repairs: "#c0392b", upgrades: "#b7791f", purchase: "#8e5aa8" };
+function costClass(categoryId, fallback = "running") {
+  const m = catById(); const c = m[categoryId];
+  const top = c ? (c.parentId || c.id) : null;
+  if (!top) return fallback;
+  if (top === "paliwo") return "fuel";
+  if (top === "naprawy") return "repairs";
+  if (top === "akcesoria-i-doposazenie") return "upgrades";
+  if (top === "zakup-i-sprzedaz-pojazdu") return "purchase";
+  return "running";
+}
+
 /** Lista pozycji kosztowych: paliwo, wydatki, naprawy, części (bez zwróconych). */
 function costEntries() {
   const out = [];
-  forVehicle("fuel").forEach((f) => out.push({ date: f.date, amount: f.total || 0, group: "Paliwo", kind: "fuel", refunded: f.refundStatus && f.refundStatus !== "none" }));
-  forVehicle("expenses").forEach((e) => out.push({ date: e.date, amount: e.amount || 0, group: topCat(e.categoryId), kind: "expense" }));
-  forVehicle("repairs").forEach((r) => out.push({ date: r.date, amount: repairTotal(r), group: topCat(r.categoryId) || "Naprawy", kind: "repair" }));
-  forVehicle("parts").filter((p) => p.status !== "returned").forEach((p) => out.push({ date: p.date, amount: p.price || 0, group: topCat(p.categoryId), kind: "part" }));
+  forVehicle("fuel").forEach((f) => out.push({ date: f.date, amount: f.total || 0, group: "Paliwo", cls: "fuel", kind: "fuel" }));
+  forVehicle("expenses").forEach((e) => out.push({ date: e.date, amount: e.amount || 0, group: topCat(e.categoryId), cls: costClass(e.categoryId), kind: "expense" }));
+  forVehicle("repairs").forEach((r) => out.push({ date: r.date, amount: repairTotal(r), group: topCat(r.categoryId) || "Naprawy", cls: costClass(r.categoryId, "repairs"), kind: "repair" }));
+  forVehicle("parts").filter((p) => p.status !== "returned").forEach((p) => out.push({ date: p.date, amount: p.price || 0, group: topCat(p.categoryId), cls: costClass(p.categoryId), kind: "part" }));
   return out;
+}
+
+/** Kluczowe dane za okres [from, to) w ms (null = cały okres). */
+function keyStats(from, to) {
+  const inP = (ms) => ms != null && (from == null || ms >= from) && (to == null || ms < to);
+  const costs = costEntries().filter((c) => inP(c.date));
+  const sum = (cls) => costs.filter((c) => c.cls === cls).reduce((s, c) => s + c.amount, 0);
+  const fuels = forVehicle("fuel").filter((f) => inP(f.date));
+  const odoPoints = [...forVehicle("fuel").map((f) => [f.date, f.odometer]), ...forVehicle("repairs").map((r) => [r.date, r.odometer])].filter(([, o]) => o > 0);
+  const inside = odoPoints.filter(([d]) => inP(d)).map(([, o]) => o);
+  const before = odoPoints.filter(([d]) => from != null && d < from).map(([, o]) => o);
+  const start = before.length ? Math.max(...before) : inside.length ? Math.min(...inside) : null;
+  const km = inside.length && start != null ? Math.max(...inside) - start : 0;
+  const refunds = forVehicle("settlements").filter((s) => s.refunded && inP(s.refundDate)).reduce((s, x) => s + (x.refundAmount ?? x.total), 0);
+  const allowance = state.data.allowances.filter((a) => a.received && inP(parseIso(a.id + "-01"))).reduce((s, a) => s + (a.amount || 0), 0);
+  const fuel = sum("fuel"), running = sum("running"), repairs = sum("repairs"), upgrades = sum("upgrades"), purchase = sum("purchase");
+  const operating = fuel + running + repairs;
+  const income = refunds + allowance;
+  const cons = consumption(fuels);
+  return {
+    fuel, running, repairs, upgrades, purchase, operating, refunds, allowance, income, km,
+    liters: fuels.reduce((s, f) => s + (f.liters || 0), 0), consumption: cons.avg,
+    fuelPer100: km ? fuel * 100 / km : null, operatingPer100: km ? operating * 100 / km : null,
+    balanceOperating: income - operating, balanceAll: income - operating - upgrades - purchase,
+  };
 }
 
 // =====================================================================
@@ -270,6 +310,8 @@ function viewDashboard() {
   if (pending.length) todo.push(h("li", {}, h("button", { class: "link", onclick: () => { state.view = "refunds"; render(); } }, `Faktury za paliwo do oddania: ${pending.length} (${money(pending.reduce((s, f) => s + f.total, 0))})`)));
   if (waiting.length) todo.push(h("li", {}, `Oddane faktury czekają na zwrot: ${money(waiting.reduce((s, x) => s + x.total, 0))}`));
   if (overdue.length) todo.push(h("li", {}, h("button", { class: "link", onclick: () => { state.view = "allowance"; render(); } }, `Ryczałt do pobrania: ${overdue.map(monthLabel).join(", ")}`)));
+  reminderList().filter((x) => x.info.state === "overdue" || x.info.state === "soon").forEach((x) => todo.push(h("li", {},
+    h("button", { class: "link", onclick: () => { state.view = "reminders"; render(); } }, `${x.r.title}: ${x.info.text}`))));
   if (stock.length) todo.push(h("li", {}, h("button", { class: "link", onclick: () => { state.view = "parts"; render(); } }, `Części na stanie (niezamontowane): ${stock.length}`)));
 
   const chartCanvas = h("canvas");
@@ -882,6 +924,7 @@ function viewStats() {
   const refunds = forVehicle("settlements").filter((s) => s.refunded && inYear(s.refundDate)).reduce((s, x) => s + (x.refundAmount ?? x.total), 0);
   const allowance = state.data.allowances.filter((a) => a.received && (!ui.year || a.id.startsWith(ui.year))).reduce((s, a) => s + (a.amount || 0), 0);
   const own = gross - refunds - allowance;
+  const ks = ui.year ? keyStats(Date.UTC(Number(ui.year), 0, 1), Date.UTC(Number(ui.year) + 1, 0, 1)) : keyStats(null, null);
   const fuels = forVehicle("fuel").filter((f) => inYear(f.date));
   const odos = [...fuels.map((f) => f.odometer), ...forVehicle("repairs").filter((r) => inYear(r.date)).map((r) => r.odometer)].filter((x) => x > 0);
   const km = odos.length > 1 ? Math.max(...odos) - Math.min(...odos) : 0;
@@ -898,8 +941,8 @@ function viewStats() {
     charts.push(new Chart(c1, {
       type: "bar",
       data: { labels: months.map((m) => ui.year ? MONTHS[Number(m.slice(5)) - 1].slice(0, 3) : m),
-        datasets: groupNames.map((g, i) => ({ label: g, stack: "s", backgroundColor: PALETTE[i % PALETTE.length],
-          data: months.map((m) => costs.filter((c) => c.group === g && monthKey(c.date) === m).reduce((s, c) => s + c.amount, 0)) })) },
+        datasets: Object.keys(CLASS_LABEL).map((k) => ({ label: CLASS_LABEL[k], stack: "s", backgroundColor: CLASS_COLOR[k],
+          data: months.map((m) => costs.filter((c) => c.cls === k && monthKey(c.date) === m).reduce((s, c) => s + c.amount, 0)) })) },
       options: { maintainAspectRatio: false, plugins: { legend: { position: "bottom" } }, scales: { x: { stacked: true }, y: { stacked: true, ticks: { callback: (x) => num(x, 0) + " zł" } } } },
     }));
     charts.push(new Chart(c2, {
@@ -922,13 +965,18 @@ function viewStats() {
     h("h1", {}, "Statystyki"),
     h("div", { class: "toolbar" }, h("select", { onchange: (e) => { ui.year = e.target.value; render(); } },
       h("option", { value: "" }, "Cały okres"), years.map((y) => h("option", { value: y, selected: y === ui.year }, y)))),
+    h("h2", {}, "Kluczowe dane"),
     h("div", { class: "cards" },
-      card("Koszty brutto", money(gross), "paliwo, wydatki, naprawy, części"),
-      card("Zwroty za paliwo", money(refunds), "otrzymane od pracodawcy"),
-      card("Ryczałt", money(allowance), "pobrany"),
-      card("Koszt własny", money(own), own < 0 ? "pracodawca pokrywa więcej niż koszty" : "po odjęciu zwrotów i ryczałtu"),
-      card("Koszt 1 km", km ? money(gross / km) : "—", km ? `brutto · własny ${money(own / km)} · ${num(km, 0)} km` : "za mało danych o przebiegu"),
-      card("Spalanie", cons.avg ? num(cons.avg) + " l/100" : "—", selfRepairs ? `naprawy samodzielne: ${selfRepairs}` : ""),
+      card("Paliwo", money(ks.fuel), `${num(ks.liters, 0)} l`),
+      card("Eksploatacja bieżąca", money(ks.running), "serwis, oleje, opony, OC, opłaty"),
+      card("Naprawy", money(ks.repairs), selfRepairs ? `w tym samodzielnych: ${selfRepairs}` : ""),
+      card("Ulepszenia i zakup", money(ks.upgrades + ks.purchase), "poza kosztami eksploatacji"),
+      card("Przejechane", ks.km ? num(ks.km, 0) + " km" : "—", ks.consumption ? `średnio ${num(ks.consumption)} l/100 km` : ""),
+      card("Paliwo na 100 km", ks.fuelPer100 != null ? money(ks.fuelPer100) : "—", "tylko paliwo"),
+      card("Eksploatacja na 100 km", ks.operatingPer100 != null ? money(ks.operatingPer100) : "—", "paliwo + eksploatacja + naprawy"),
+      card("Przychody z auta", money(ks.income), `zwroty ${money(ks.refunds)} · ryczałt ${money(ks.allowance)}`),
+      card("Bilans eksploatacji", money(ks.balanceOperating), ks.balanceOperating >= 0 ? "auto na siebie zarabia" : "dopłacasz do eksploatacji"),
+      card("Bilans z ulepszeniami", money(ks.balanceAll), "po odjęciu ulepszeń i zakupu"),
     ),
     h("div", { class: "panel" }, h("h2", {}, "Koszty w miesiącach"), h("div", { class: "chart-box" }, c1)),
     h("div", { class: "grid2" },
@@ -939,4 +987,147 @@ function viewStats() {
       groupNames.map((g) => h("tr", {}, h("td", {}, g), h("td", { class: "num" }, money(groups[g])), h("td", { class: "num muted" }, gross ? num(groups[g] * 100 / gross, 1) + " %" : ""))),
     ))),
   ];
+}
+
+
+// =====================================================================
+// Przypomnienia serwisowe
+// =====================================================================
+
+function addMonthsMs(ms, n) { const d = new Date(ms); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + n, d.getUTCDate()); }
+const nextDateOf = (r) => r.dueDate ?? (r.lastDate != null && r.intervalMonths != null ? addMonthsMs(r.lastDate, r.intervalMonths) : null);
+const nextOdoOf = (r) => r.dueOdometer ?? (r.lastOdometer != null && r.intervalKm != null ? r.lastOdometer + r.intervalKm : null);
+function currentOdo() {
+  const v = V();
+  const all = [...forVehicle("fuel").map((f) => f.odometer), ...forVehicle("repairs").map((r) => r.odometer), v?.initialOdometer].filter((x) => x > 0);
+  return all.length ? Math.max(...all) : null;
+}
+function kmPerDay() {
+  const from = todayMs() - 365 * DAY;
+  const f = forVehicle("fuel").filter((x) => x.date >= from && x.odometer > 0).sort((a, b) => a.date - b.date);
+  if (f.length < 2) return null;
+  const days = (f[f.length - 1].date - f[0].date) / DAY;
+  return days > 0 ? (f[f.length - 1].odometer - f[0].odometer) / days : null;
+}
+function reminderInfo(r, odo) {
+  const nd = nextDateOf(r); const no = nextOdoOf(r);
+  const days = nd != null ? Math.round((nd - todayMs()) / DAY) : null;
+  const km = no != null && odo != null ? no - odo : null;
+  let st = "ok";
+  if (days == null && km == null) st = "unknown";
+  else if ((days != null && days < 0) || (km != null && km < 0)) st = "overdue";
+  else if ((days != null && days <= (r.warnDays ?? 14)) || (km != null && km <= (r.warnKm ?? 500))) st = "soon";
+  const parts = [];
+  if (days != null) parts.push(days < 0 ? `${-days} dni po terminie` : days === 0 ? "dziś" : `za ${days} dni`);
+  if (km != null) parts.push(km < 0 ? `${num(-km, 0)} km po terminie` : `za ${num(km, 0)} km`);
+  const perDay = kmPerDay();
+  const est = nd ?? (no != null && odo != null && perDay ? todayMs() + Math.max(0, Math.round((no - odo) / perDay)) * DAY : null);
+  return { state: st, text: parts.join(" · ") || "brak terminu", nextDate: nd, nextOdo: no, est };
+}
+function reminderList() {
+  const odo = currentOdo();
+  const order = { overdue: 0, soon: 1, ok: 2, unknown: 3 };
+  return forVehicle("reminders").filter((r) => r.active !== false).map((r) => ({ r, info: reminderInfo(r, odo) }))
+    .sort((a, b) => order[a.info.state] - order[b.info.state] || (a.info.est ?? 9e15) - (b.info.est ?? 9e15));
+}
+function calendarUrl(r, ms) {
+  const d = isoDate(ms).replace(/-/g, ""); const n = isoDate(ms + DAY).replace(/-/g, "");
+  return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(r.title + " – " + (V()?.name || ""))}&dates=${d}/${n}&details=${encodeURIComponent("Przypomnienie z aplikacji AUTO")}`;
+}
+function reminderData(r) {
+  const out = {
+    vehicleId: r.vehicleId, title: r.title, intervalKm: r.intervalKm ?? null, intervalMonths: r.intervalMonths ?? null,
+    lastDate: r.lastDate ?? null, lastOdometer: r.lastOdometer ?? null, dueDate: r.dueDate ?? null, dueOdometer: r.dueOdometer ?? null,
+    warnDays: r.warnDays ?? 14, warnKm: r.warnKm ?? 500, email: r.email ?? true, active: r.active ?? true, note: r.note || "",
+  };
+  out.nextDate = nextDateOf(out); out.nextOdometer = nextOdoOf(out);
+  return out;
+}
+
+function viewReminders() {
+  const odo = currentOdo();
+  const all = forVehicle("reminders");
+  const active = reminderList();
+  const inactive = all.filter((r) => r.active === false);
+  const cls = { overdue: "bad", soon: "accent", ok: "muted", unknown: "muted" };
+  const row = ({ r, info }) => h("tr", { class: "clickable", onclick: () => reminderModal(r) },
+    h("td", {}, h("b", {}, r.title), r.note ? h("div", { class: "muted" }, r.note) : null),
+    h("td", { class: cls[info.state] }, info.text),
+    h("td", {}, info.nextDate ? fmtDate(info.nextDate) : info.est ? "ok. " + fmtDate(info.est) : "—"),
+    h("td", { class: "num" }, info.nextOdo ? num(info.nextOdo, 0) + " km" : "—"),
+    h("td", { class: "muted" }, [r.intervalKm ? `co ${num(r.intervalKm, 0)} km` : null, r.intervalMonths ? `co ${r.intervalMonths} mies.` : null].filter(Boolean).join(" / ")),
+    h("td", { onclick: (e) => e.stopPropagation() },
+      h("button", { class: "btn", onclick: () => doneModal(r, odo) }, "Wykonano"), " ",
+      info.est ? h("a", { class: "link", href: calendarUrl(r, info.est), target: "_blank", rel: "noopener" }, "Do kalendarza") : null),
+  );
+  return [
+    h("h1", {}, "Przypomnienia serwisowe"),
+    h("div", { class: "toolbar" },
+      h("span", { class: "muted" }, `Bieżący przebieg: ${odo ? num(odo, 0) + " km" : "brak danych"}`),
+      h("span", { class: "spacer" }),
+      h("button", { class: "btn primary", onclick: () => reminderModal({ vehicleId: V().id, warnDays: 14, warnKm: 500, active: true }) }, "+ Przypomnienie")),
+    active.length ? h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, ["Czynność", "Stan", "Termin", "Przy przebiegu", "Interwał", ""].map((t) => h("th", {}, t)))),
+      h("tbody", {}, active.map(row)))) : h("div", { class: "empty" }, "Brak aktywnych przypomnień."),
+    inactive.length ? h("div", { class: "panel", style: "margin-top:16px" }, h("h2", {}, "Wyłączone"),
+      inactive.map((r) => h("div", { class: "list-item", onclick: () => reminderModal(r) }, r.title))) : null,
+  ];
+}
+
+const TEMPLATES = [
+  ["Wymiana oleju silnikowego", 10000, 12], ["Przegląd techniczny", null, 12], ["Ubezpieczenie OC/AC", null, 12],
+  ["Wymiana filtra kabinowego", 15000, 12], ["Płyn hamulcowy", null, 24], ["Olej w skrzyni biegów", 60000, null],
+  ["Rozrząd", 120000, 60], ["Wymiana opon (sezon)", null, 6],
+];
+
+function reminderModal(r) {
+  const tpl = h("select", {}, h("option", { value: "" }, "— szablon —"), TEMPLATES.map((t, i) => h("option", { value: i }, t[0])));
+  const title = h("input", { value: r.title || "" });
+  const km = h("input", { value: r.intervalKm ?? "" });
+  const months = h("input", { value: r.intervalMonths ?? "" });
+  const lastDate = h("input", { type: "date", value: r.lastDate != null ? isoDate(r.lastDate) : "" });
+  const lastOdo = h("input", { value: r.lastOdometer ?? "" });
+  const dueDate = h("input", { type: "date", value: r.dueDate != null ? isoDate(r.dueDate) : "" });
+  const dueOdo = h("input", { value: r.dueOdometer ?? "" });
+  const warnDays = h("input", { value: r.warnDays ?? 14 });
+  const warnKm = h("input", { value: r.warnKm ?? 500 });
+  const active = h("input", { type: "checkbox", checked: r.active !== false });
+  const note = h("input", { value: r.note || "" });
+  tpl.onchange = () => { const t = TEMPLATES[tpl.value]; if (!t) return; title.value = t[0]; km.value = t[1] ?? ""; months.value = t[2] ?? ""; };
+  modal(r.id ? "Przypomnienie" : "Nowe przypomnienie", h("div", {},
+    r.id ? null : h("div", { style: "margin-bottom:10px" }, tpl),
+    h("div", { class: "form" },
+      field("Nazwa", title), field("Co ile km", km), field("Co ile miesięcy", months),
+      field("Ostatnio (data)", lastDate), field("Ostatnio (km)", lastOdo),
+      field("Konkretny termin", dueDate), field("lub przy km", dueOdo),
+      field("Uprzedź (dni)", warnDays), field("Uprzedź (km)", warnKm),
+      r.id ? field("Aktywne", active) : null, field("Notatka", note)),
+    h("p", { class: "muted" }, "Termin liczy się od ostatniego wykonania + interwał, albo z konkretnego terminu (np. koniec polisy)."),
+  ), (close) => [
+    r.id ? h("button", { class: "btn danger left", onclick: () => { close(); confirmDialog("Usunąć przypomnienie?", "Tej operacji nie można cofnąć.", () => deleteDoc(userDoc("reminders", r.id)).catch(log("rem"))); } }, "Usuń") : null,
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      if (!title.value.trim()) { toast("Podaj nazwę."); return; }
+      setDoc(userDoc("reminders", r.id || newId()), reminderData({ ...r, title: title.value.trim(), intervalKm: parseNum(km.value), intervalMonths: parseNum(months.value),
+        lastDate: lastDate.value ? parseIso(lastDate.value) : null, lastOdometer: parseNum(lastOdo.value),
+        dueDate: dueDate.value ? parseIso(dueDate.value) : null, dueOdometer: parseNum(dueOdo.value),
+        warnDays: parseNum(warnDays.value) ?? 14, warnKm: parseNum(warnKm.value) ?? 500, active: r.id ? active.checked : true, note: note.value.trim() })).catch(log("rem"));
+      close();
+    } }, "Zapisz"),
+  ]);
+}
+
+function doneModal(r, odo) {
+  const date = h("input", { type: "date", value: isoDate(todayMs()) });
+  const km = h("input", { value: odo ?? "" });
+  const repeating = r.intervalKm != null || r.intervalMonths != null;
+  modal(`Wykonano: ${r.title}`, h("div", {}, h("div", { class: "form" }, field("Data", date), field("Przebieg (km)", km)),
+    h("p", { class: "muted" }, repeating ? "Następny termin policzy się od tej daty i przebiegu." : "Przypomnienie jednorazowe – zostanie wyłączone.")),
+  (close) => [
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      setDoc(userDoc("reminders", r.id), reminderData({ ...r, lastDate: parseIso(date.value), lastOdometer: parseNum(km.value), dueDate: null, dueOdometer: null, active: repeating })).catch(log("done"));
+      close();
+    } }, "Zapisz"),
+  ]);
 }
