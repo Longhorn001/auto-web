@@ -1,0 +1,942 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
+import { getAuth, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-auth.js";
+import {
+  getFirestore, collection, doc, onSnapshot, setDoc, deleteDoc, writeBatch, deleteField,
+} from "https://www.gstatic.com/firebasejs/10.12.4/firebase-firestore.js";
+import { firebaseConfig } from "./config.js";
+
+// =====================================================================
+// Firebase i stan
+// =====================================================================
+
+const fb = initializeApp(firebaseConfig);
+const auth = getAuth(fb);
+const db = getFirestore(fb);
+
+const COLS = ["vehicles", "categories", "fuel", "settlements", "expenses", "allowances", "allowancePlans", "parts", "repairs", "attachments", "importSkip"];
+const state = { uid: null, vehicleId: localStorage.getItem("vehicleId"), view: "dashboard", data: {}, ui: {} };
+COLS.forEach((c) => (state.data[c] = []));
+let unsub = [];
+
+const userCol = (name) => collection(db, "users", state.uid, name);
+const userDoc = (name, id) => doc(db, "users", state.uid, name, id);
+const newId = () => doc(userCol("ids")).id;
+
+onAuthStateChanged(auth, (user) => {
+  unsub.forEach((u) => u());
+  unsub = [];
+  if (!user) {
+    state.uid = null;
+    show("login");
+    return;
+  }
+  state.uid = user.uid;
+  $("#userEmail").textContent = user.email || "";
+  show("app");
+  COLS.forEach((name) => {
+    unsub.push(onSnapshot(userCol(name), (snap) => {
+      state.data[name] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      scheduleRender();
+    }, (err) => console.warn(name, err)));
+  });
+});
+
+$("#loginBtn").onclick = async () => {
+  $("#loginError").textContent = "";
+  try { await signInWithPopup(auth, new GoogleAuthProvider()); }
+  catch (e) { $("#loginError").textContent = "Logowanie nie powiodło się: " + e.message; }
+};
+$("#logoutBtn").onclick = () => signOut(auth);
+$("#vehicleSelect").onchange = (e) => { state.vehicleId = e.target.value; localStorage.setItem("vehicleId", state.vehicleId); render(); };
+
+function show(which) {
+  $("#login").classList.toggle("hidden", which !== "login");
+  $("#app").classList.toggle("hidden", which !== "app");
+}
+
+// =====================================================================
+// Pomocnicze
+// =====================================================================
+
+function $(s) { return document.querySelector(s); }
+
+/** Tworzy element DOM; tekst zawsze przez textContent (bez wstrzykiwania HTML). */
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2).toLowerCase(), v);
+    else if (k === "class") el.className = v;
+    else if (k === "value") el.value = v;
+    else if (k === "checked") el.checked = !!v;
+    else if (k === "style") el.style.cssText = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat(Infinity)) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+const moneyFmt = new Intl.NumberFormat("pl-PL", { style: "currency", currency: "PLN" });
+const numFmt = (d) => new Intl.NumberFormat("pl-PL", { minimumFractionDigits: d, maximumFractionDigits: d });
+const money = (v) => moneyFmt.format(v || 0);
+const num = (v, d = 2) => numFmt(d).format(v || 0);
+const DAY = 86400000;
+const fmtDate = (ms) => { if (!ms && ms !== 0) return ""; const s = new Date(ms).toISOString().slice(0, 10); return `${s.slice(8, 10)}.${s.slice(5, 7)}.${s.slice(0, 4)}`; };
+const isoDate = (ms) => new Date(ms || todayMs()).toISOString().slice(0, 10);
+const parseIso = (s) => { const [y, m, d] = s.split("-").map(Number); return Date.UTC(y, m - 1, d); };
+function todayMs() { const n = new Date(); return Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()); }
+const monthKey = (ms) => new Date(ms).toISOString().slice(0, 7);
+const MONTHS = ["styczeń", "luty", "marzec", "kwiecień", "maj", "czerwiec", "lipiec", "sierpień", "wrzesień", "październik", "listopad", "grudzień"];
+const monthLabel = (k) => { const [y, m] = k.split("-"); const n = MONTHS[Number(m) - 1] || k; return n[0].toUpperCase() + n.slice(1) + " " + y; };
+const parseNum = (s) => { if (s === null || s === undefined) return null; const v = Number(String(s).replace(/[\s\u00a0\u202f]/g, "").replace(",", ".")); return Number.isFinite(v) && String(s).trim() !== "" ? v : null; };
+const plain = (v, d = 2) => (v === null || v === undefined ? "" : Number(v).toFixed(d).replace(".", ","));
+const PL_MAP = { ą: "a", ć: "c", ę: "e", ł: "l", ń: "n", ó: "o", ś: "s", ź: "z", ż: "z" };
+const slug = (t) => t.toLowerCase().split("").map((c) => PL_MAP[c] || c).join("").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+const prevMonthKey = () => { const n = new Date(); const d = new Date(Date.UTC(n.getFullYear(), n.getMonth() - 1, 1)); return d.toISOString().slice(0, 7); };
+const addMonth = (k, n = 1) => { const [y, m] = k.split("-").map(Number); return new Date(Date.UTC(y, m - 1 + n, 1)).toISOString().slice(0, 7); };
+const log = (tag) => (e) => { console.warn(tag, e); toast("Błąd zapisu: " + e.message); };
+
+function toast(msg) {
+  const t = h("div", { style: "position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#1b2230;color:#fff;padding:10px 16px;border-radius:8px;z-index:20" }, msg);
+  document.body.append(t);
+  setTimeout(() => t.remove(), 3500);
+}
+
+// Dane bieżącego pojazdu
+const V = () => state.data.vehicles.find((v) => v.id === state.vehicleId) || state.data.vehicles.filter((v) => v.active !== false)[0] || state.data.vehicles[0];
+const forVehicle = (name) => { const v = V(); return v ? state.data[name].filter((x) => x.vehicleId === v.id) : []; };
+const catById = () => Object.fromEntries(state.data.categories.map((c) => [c.id, c]));
+function catPath(id) {
+  const m = catById(); const c = m[id]; if (!c) return "bez kategorii";
+  const p = c.parentId ? m[c.parentId] : null; return p ? `${p.name} › ${c.name}` : c.name;
+}
+const topCat = (id) => { const m = catById(); const c = m[id]; if (!c) return "Inne"; return c.parentId ? (m[c.parentId]?.name || c.name) : c.name; };
+function categoryOptions(selected) {
+  const cats = state.data.categories.filter((c) => c.active !== false || c.id === selected);
+  const parents = cats.filter((c) => !c.parentId).sort((a, b) => (a.order || 0) - (b.order || 0));
+  const opts = [];
+  for (const p of parents) {
+    opts.push(h("option", { value: p.id, selected: p.id === selected }, p.name));
+    cats.filter((c) => c.parentId === p.id).sort((a, b) => (a.order || 0) - (b.order || 0))
+      .forEach((c) => opts.push(h("option", { value: c.id, selected: c.id === selected }, "\u00a0\u00a0\u00a0" + c.name)));
+  }
+  return opts;
+}
+
+const repairTotal = (r) => (r.items || []).reduce((s, i) => s + (i.type === "own" ? 0 : (i.quantity || 0) * (i.unitPrice || 0)), 0);
+const ITEM_LABEL = { labor: "Robocizna", part: "Część", material: "Materiał", own: "Moja część" };
+const REFUND_LABEL = { none: "koszt prywatny", pending: "do rozliczenia", submitted: "faktura oddana", refunded: "zwrot otrzymany" };
+
+function consumption(fuels) {
+  const sorted = fuels.filter((f) => f.odometer > 0).sort((a, b) => a.odometer - b.odometer || a.date - b.date);
+  const per = {}; let last = null; let liters = 0; let tl = 0; let td = 0;
+  for (const f of sorted) {
+    if (last === null) { if (f.fullTank !== false) last = f.odometer; continue; }
+    liters += f.liters || 0;
+    if (f.fullTank !== false) {
+      const dist = f.odometer - last;
+      if (dist > 0) { per[f.id] = liters * 100 / dist; tl += liters; td += dist; }
+      last = f.odometer; liters = 0;
+    }
+  }
+  return { per, avg: td > 0 ? tl * 100 / td : null, distance: td };
+}
+
+function planFor(month) {
+  return state.data.allowancePlans.filter((p) => month >= p.fromMonth && (!p.toMonth || month <= p.toMonth))
+    .sort((a, b) => (b.fromMonth > a.fromMonth ? 1 : -1))[0];
+}
+function dueMonths() {
+  const last = prevMonthKey(); const set = new Set();
+  for (const p of state.data.allowancePlans) {
+    if (!p.fromMonth) continue;
+    for (let m = p.fromMonth; m <= last && (!p.toMonth || m <= p.toMonth); m = addMonth(m)) set.add(m);
+  }
+  return [...set].sort().reverse();
+}
+function overdueMonths() {
+  const by = Object.fromEntries(state.data.allowances.map((a) => [a.id, a]));
+  return dueMonths().filter((m) => !(by[m] && (by[m].received || by[m].notApplicable)));
+}
+
+// =====================================================================
+// Render
+// =====================================================================
+
+const VIEWS = [
+  ["dashboard", "Pulpit"], ["expenses", "Wydatki"], ["repairs", "Naprawy"], ["parts", "Części"],
+  ["fuel", "Tankowania"], ["refunds", "Zwroty"], ["allowance", "Ryczałt"], ["stats", "Statystyki"],
+];
+
+let renderPending = false;
+function scheduleRender() {
+  // Nie przerywamy pisania w polu – odświeżenie po opuszczeniu pola.
+  const a = document.activeElement;
+  if (a && $("#main").contains(a) && ["INPUT", "TEXTAREA"].includes(a.tagName)) {
+    if (!renderPending) { renderPending = true; a.addEventListener("blur", () => { renderPending = false; render(); }, { once: true }); }
+    return;
+  }
+  render();
+}
+
+const charts = [];
+function render() {
+  if (!state.uid) return;
+  charts.splice(0).forEach((c) => c.destroy());
+  // Pojazdy
+  const sel = $("#vehicleSelect");
+  const v = V();
+  sel.replaceChildren(...state.data.vehicles.map((x) => h("option", { value: x.id, selected: v && x.id === v.id }, x.name || "Pojazd")));
+  // Menu
+  const badges = {
+    repairs: forVehicle("repairs").filter((r) => r.draft).length,
+    refunds: forVehicle("fuel").filter((f) => f.refundStatus === "pending").length,
+    allowance: overdueMonths().length,
+  };
+  $("#nav").replaceChildren(...VIEWS.map(([id, label]) => h("a", {
+    class: state.view === id ? "active" : "", onclick: () => { state.view = id; render(); },
+  }, label, badges[id] ? h("span", { class: "badge" }, badges[id]) : null)));
+  const main = $("#main");
+  const scroll = main.scrollTop;
+  if (!v && !["allowance"].includes(state.view)) {
+    main.replaceChildren(h("h1", {}, "Brak pojazdu"), h("p", {}, "Dodaj pojazd w aplikacji na telefonie (Więcej → Pojazdy)."));
+    return;
+  }
+  const fn = { dashboard: viewDashboard, expenses: viewExpenses, repairs: viewRepairs, parts: viewParts, fuel: viewFuel, refunds: viewRefunds, allowance: viewAllowance, stats: viewStats }[state.view];
+  main.replaceChildren(...[].concat(fn()));
+  main.scrollTop = scroll;
+}
+
+// =====================================================================
+// Modal
+// =====================================================================
+
+function modal(title, body, actions) {
+  const back = h("div", { class: "modal-back", onclick: (e) => { if (e.target === back) close(); } });
+  const close = () => back.remove();
+  const box = h("div", { class: "modal" }, h("h2", {}, title), body, h("div", { class: "actions" }, actions(close)));
+  back.append(box);
+  $("#modalRoot").append(back);
+  const first = box.querySelector("input, select, textarea");
+  if (first) first.focus();
+  return close;
+}
+const field = (label, input) => [h("label", {}, label), input];
+const confirmDialog = (title, text, onOk) => modal(title, h("p", {}, text), (close) => [
+  h("button", { class: "btn", onclick: close }, "Anuluj"),
+  h("button", { class: "btn primary", onclick: () => { onOk(); close(); } }, "Potwierdź"),
+]);
+
+// =====================================================================
+// Koszty – wspólne zestawienie wszystkich wydatków pojazdu
+// =====================================================================
+
+/** Lista pozycji kosztowych: paliwo, wydatki, naprawy, części (bez zwróconych). */
+function costEntries() {
+  const out = [];
+  forVehicle("fuel").forEach((f) => out.push({ date: f.date, amount: f.total || 0, group: "Paliwo", kind: "fuel", refunded: f.refundStatus && f.refundStatus !== "none" }));
+  forVehicle("expenses").forEach((e) => out.push({ date: e.date, amount: e.amount || 0, group: topCat(e.categoryId), kind: "expense" }));
+  forVehicle("repairs").forEach((r) => out.push({ date: r.date, amount: repairTotal(r), group: topCat(r.categoryId) || "Naprawy", kind: "repair" }));
+  forVehicle("parts").filter((p) => p.status !== "returned").forEach((p) => out.push({ date: p.date, amount: p.price || 0, group: topCat(p.categoryId), kind: "part" }));
+  return out;
+}
+
+// =====================================================================
+// Pulpit
+// =====================================================================
+
+function viewDashboard() {
+  const v = V();
+  const thisMonth = monthKey(todayMs());
+  const year = thisMonth.slice(0, 4);
+  const costs = costEntries();
+  const monthSum = costs.filter((c) => monthKey(c.date) === thisMonth).reduce((s, c) => s + c.amount, 0);
+  const yearCosts = costs.filter((c) => monthKey(c.date).startsWith(year));
+  const yearSum = yearCosts.reduce((s, c) => s + c.amount, 0);
+  const fuels = forVehicle("fuel");
+  const cons = consumption(fuels);
+  const lastOdo = Math.max(0, ...fuels.map((f) => f.odometer || 0), ...forVehicle("repairs").map((r) => r.odometer || 0));
+  const pending = fuels.filter((f) => f.refundStatus === "pending");
+  const waiting = forVehicle("settlements").filter((s) => !s.refunded);
+  const drafts = forVehicle("repairs").filter((r) => r.draft);
+  const stock = forVehicle("parts").filter((p) => p.status === "stock");
+  const overdue = overdueMonths();
+
+  const todo = [];
+  if (drafts.length) todo.push(h("li", {}, h("button", { class: "link", onclick: () => { state.view = "repairs"; render(); } }, `Naprawy do uzupełnienia: ${drafts.length}`)));
+  if (pending.length) todo.push(h("li", {}, h("button", { class: "link", onclick: () => { state.view = "refunds"; render(); } }, `Faktury za paliwo do oddania: ${pending.length} (${money(pending.reduce((s, f) => s + f.total, 0))})`)));
+  if (waiting.length) todo.push(h("li", {}, `Oddane faktury czekają na zwrot: ${money(waiting.reduce((s, x) => s + x.total, 0))}`));
+  if (overdue.length) todo.push(h("li", {}, h("button", { class: "link", onclick: () => { state.view = "allowance"; render(); } }, `Ryczałt do pobrania: ${overdue.map(monthLabel).join(", ")}`)));
+  if (stock.length) todo.push(h("li", {}, h("button", { class: "link", onclick: () => { state.view = "parts"; render(); } }, `Części na stanie (niezamontowane): ${stock.length}`)));
+
+  const chartCanvas = h("canvas");
+  const box = h("div", { class: "chart-box" }, chartCanvas);
+  setTimeout(() => {
+    const months = []; for (let i = 11; i >= 0; i--) months.push(addMonth(thisMonth, -i));
+    const groups = ["Paliwo", "Pozostałe"];
+    const data = groups.map((g) => months.map((m) => costs.filter((c) => monthKey(c.date) === m && (g === "Paliwo" ? c.group === "Paliwo" : c.group !== "Paliwo")).reduce((s, c) => s + c.amount, 0)));
+    charts.push(new Chart(chartCanvas, {
+      type: "bar",
+      data: { labels: months.map((m) => MONTHS[Number(m.slice(5)) - 1].slice(0, 3)), datasets: groups.map((g, i) => ({ label: g, data: data[i], backgroundColor: i ? "#9db7dc" : "#1e4e8c", stack: "s" })) },
+      options: { maintainAspectRatio: false, plugins: { legend: { position: "bottom" } }, scales: { y: { ticks: { callback: (x) => num(x, 0) + " zł" } } } },
+    }));
+  });
+
+  return [
+    h("h1", {}, v.name || "Pulpit"),
+    h("div", { class: "cards" },
+      card(monthLabel(thisMonth), money(monthSum), "koszty w tym miesiącu"),
+      card(`Rok ${year}`, money(yearSum), "koszty od początku roku"),
+      card("Przebieg", lastOdo ? num(lastOdo, 0) + " km" : "—", "ostatni zapisany"),
+      card("Spalanie", cons.avg ? num(cons.avg) + " l/100" : "—", cons.distance ? `na ${num(cons.distance, 0)} km` : ""),
+    ),
+    h("div", { class: "grid2" },
+      h("div", { class: "panel" }, h("h2", {}, "Do zrobienia"), todo.length ? h("ul", {}, todo) : h("p", { class: "muted" }, "Wszystko załatwione.")),
+      h("div", { class: "panel" }, h("h2", {}, "Koszty – ostatnie 12 miesięcy"), box),
+    ),
+  ];
+}
+
+function card(label, value, sub) {
+  return h("div", { class: "card" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "sub" }, sub) : null);
+}
+
+// =====================================================================
+// Wydatki – z porządkowaniem zbiorczym
+// =====================================================================
+
+function viewExpenses() {
+  const ui = (state.ui.expenses ||= { year: "", cat: "", q: "", selected: new Set() });
+  const all = forVehicle("expenses");
+  const years = [...new Set(all.map((e) => monthKey(e.date).slice(0, 4)))].sort().reverse();
+  const q = ui.q.toLowerCase();
+  const list = all
+    .filter((e) => !ui.year || monthKey(e.date).startsWith(ui.year))
+    .filter((e) => !ui.cat || e.categoryId === ui.cat || catById()[e.categoryId]?.parentId === ui.cat)
+    .filter((e) => !q || `${e.notes} ${e.vendor} ${catPath(e.categoryId)}`.toLowerCase().includes(q))
+    .sort((a, b) => b.date - a.date);
+  // zaznaczenie tylko w obrębie widocznych
+  for (const id of [...ui.selected]) if (!list.some((e) => e.id === id)) ui.selected.delete(id);
+  const selected = list.filter((e) => ui.selected.has(e.id));
+
+  const toolbar = h("div", { class: "toolbar" },
+    h("select", { onchange: (e) => { ui.year = e.target.value; render(); } },
+      h("option", { value: "" }, "Wszystkie lata"), years.map((y) => h("option", { value: y, selected: y === ui.year }, y))),
+    h("select", { onchange: (e) => { ui.cat = e.target.value; render(); } },
+      h("option", { value: "" }, "Wszystkie kategorie"), categoryOptions(ui.cat)),
+    h("input", { placeholder: "Szukaj…", value: ui.q, oninput: (e) => { ui.q = e.target.value; }, onchange: () => render(), onkeydown: (e) => { if (e.key === "Enter") render(); } }),
+    h("span", { class: "spacer" }),
+    h("span", { class: "muted" }, `${list.length} pozycji · ${money(list.reduce((s, e) => s + e.amount, 0))}`),
+    h("button", { class: "btn primary", onclick: () => expenseModal({ vehicleId: V().id, date: todayMs(), categoryId: "", amount: null }) }, "+ Wydatek"),
+  );
+
+  const bulk = selected.length ? h("div", { class: "toolbar panel", style: "padding:10px" },
+    h("b", {}, `Zaznaczone: ${selected.length} · ${money(selected.reduce((s, e) => s + e.amount, 0))}`),
+    h("select", { onchange: (e) => { if (e.target.value) bulkCategory(selected, e.target.value); } },
+      h("option", { value: "" }, "Zmień kategorię na…"), categoryOptions("")),
+    h("button", { class: "btn", onclick: () => moveToPartsModal(selected) }, "Przenieś do części"),
+    h("button", { class: "btn", onclick: () => moveToRepairModal(selected) }, "Przenieś do naprawy"),
+    h("button", { class: "btn danger", onclick: () => confirmDialog("Usunąć wydatki?", `Usunąć ${selected.length} pozycji? Tej operacji nie można cofnąć.`, () => bulkDelete(selected)) }, "Usuń"),
+    h("button", { class: "link", onclick: () => { ui.selected.clear(); render(); } }, "Odznacz"),
+  ) : null;
+
+  const allChecked = list.length > 0 && selected.length === list.length;
+  const table = h("div", { class: "table-wrap" }, h("table", {},
+    h("thead", {}, h("tr", {},
+      h("th", {}, h("input", { type: "checkbox", checked: allChecked, onchange: (e) => { if (e.target.checked) list.forEach((x) => ui.selected.add(x.id)); else ui.selected.clear(); render(); } })),
+      h("th", {}, "Data"), h("th", {}, "Kategoria"), h("th", {}, "Opis"), h("th", {}, "Sprzedawca"), h("th", { class: "num" }, "Kwota"))),
+    h("tbody", {}, list.map((e) => h("tr", { class: "clickable" + (ui.selected.has(e.id) ? " selected" : "") },
+      h("td", { onclick: (ev) => ev.stopPropagation() }, h("input", { type: "checkbox", checked: ui.selected.has(e.id), onchange: (ev) => { ev.target.checked ? ui.selected.add(e.id) : ui.selected.delete(e.id); render(); } })),
+      h("td", { onclick: () => expenseModal(e) }, fmtDate(e.date)),
+      h("td", { onclick: (ev) => ev.stopPropagation() }, h("select", { onchange: (ev) => saveExpense({ ...e, categoryId: ev.target.value }) }, categoryOptions(e.categoryId))),
+      h("td", { onclick: () => expenseModal(e) }, e.notes || ""),
+      h("td", { onclick: () => expenseModal(e) }, e.vendor || ""),
+      h("td", { class: "num", onclick: () => expenseModal(e) }, money(e.amount)),
+    ))),
+  ));
+  return [h("h1", {}, "Wydatki"), toolbar, bulk, list.length ? table : h("div", { class: "empty" }, "Brak wydatków.")];
+}
+
+function expenseData(e) {
+  return { vehicleId: e.vehicleId, date: e.date, odometer: e.odometer ?? null, categoryId: e.categoryId || "", amount: e.amount || 0, vendor: e.vendor || "", notes: e.notes || "" };
+}
+function saveExpense(e) {
+  const id = e.id || newId();
+  setDoc(userDoc("expenses", id), expenseData(e)).catch(log("expense"));
+}
+function bulkCategory(list, categoryId) {
+  const b = writeBatch(db);
+  list.forEach((e) => b.update(userDoc("expenses", e.id), { categoryId }));
+  b.commit().catch(log("bulkCategory"));
+  toast(`Zmieniono kategorię ${list.length} pozycji.`);
+}
+function bulkDelete(list) {
+  const b = writeBatch(db);
+  list.forEach((e) => b.delete(userDoc("expenses", e.id)));
+  b.commit().catch(log("bulkDelete"));
+  state.ui.expenses.selected.clear();
+}
+
+function expenseModal(e) {
+  const date = h("input", { type: "date", value: isoDate(e.date) });
+  const cat = h("select", {}, h("option", { value: "" }, "— wybierz —"), categoryOptions(e.categoryId));
+  const amount = h("input", { value: plain(e.amount), inputmode: "decimal" });
+  const vendor = h("input", { value: e.vendor || "" });
+  const odo = h("input", { value: e.odometer ?? "", inputmode: "numeric" });
+  const notes = h("input", { value: e.notes || "" });
+  modal(e.id ? "Wydatek" : "Nowy wydatek", h("div", { class: "form" },
+    field("Data", date), field("Kategoria", cat), field("Kwota (zł)", amount), field("Sprzedawca", vendor), field("Przebieg", odo), field("Opis", notes),
+  ), (close) => [
+    e.id ? h("button", { class: "btn danger left", onclick: () => { close(); confirmDialog("Usunąć wydatek?", "Tej operacji nie można cofnąć.", () => deleteDoc(userDoc("expenses", e.id)).catch(log("del"))); } }, "Usuń") : null,
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      const a = parseNum(amount.value);
+      if (a === null || !cat.value) { toast("Podaj kwotę i kategorię."); return; }
+      saveExpense({ ...e, date: parseIso(date.value), categoryId: cat.value, amount: a, vendor: vendor.value.trim(), odometer: parseNum(odo.value), notes: notes.value.trim() });
+      close();
+    } }, "Zapisz"),
+  ]);
+}
+
+function markSkip(b, e, to) {
+  if (String(e.id).startsWith("fuelio-")) b.set(userDoc("importSkip", e.id), { movedTo: to });
+}
+
+function moveToPartsModal(list) {
+  const installed = h("input", { type: "checkbox", checked: true });
+  modal("Przenieś do części", h("div", {},
+    h("p", {}, `Każdy z ${list.length} wydatków stanie się zakupem części z tą samą datą, kwotą, opisem i kategorią.`),
+    h("label", {}, installed, " Części już zamontowane"),
+  ), (close) => [
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      const b = writeBatch(db);
+      list.forEach((e) => {
+        b.set(userDoc("parts", newId()), {
+          vehicleId: e.vehicleId, date: e.date, name: e.notes || e.vendor || "Część", partNumber: "", quantity: 1,
+          price: e.amount || 0, vendor: e.vendor || "", categoryId: e.categoryId || "", status: installed.checked ? "installed" : "stock", repairId: null, notes: "",
+        });
+        b.delete(userDoc("expenses", e.id));
+        markSkip(b, e, "part");
+      });
+      b.commit().then(() => toast(`Przeniesiono ${list.length} pozycji do części.`)).catch(log("toParts"));
+      state.ui.expenses.selected.clear();
+      close();
+    } }, "Przenieś"),
+  ]);
+}
+
+function guessType(text) {
+  const t = (text || "").toLowerCase();
+  if (/robociz|montaż|montaz|wymian|usług|uslug|diagnost/.test(t)) return "labor";
+  if (/olej|płyn|plyn|smar|środek|srodek/.test(t)) return "material";
+  return "part";
+}
+
+function moveToRepairModal(list) {
+  const repairs = forVehicle("repairs").sort((a, b) => b.date - a.date);
+  const target = h("select", {}, h("option", { value: "" }, "Nowa naprawa"),
+    repairs.map((r) => h("option", { value: r.id }, `${fmtDate(r.date)} · ${r.description || r.workshop || "naprawa"}`)));
+  const first = [...list].sort((a, b) => a.date - b.date)[0];
+  const desc = h("input", { value: first.notes || "" });
+  const workshop = h("input", { value: first.vendor || "" });
+  const cat = h("select", {}, categoryOptions(first.categoryId && topCat(first.categoryId) === "Naprawy" ? first.categoryId : "naprawy"));
+  const rows = list.map((e) => ({ e, type: h("select", {}, Object.entries(ITEM_LABEL).filter(([k]) => k !== "own").map(([k, l]) => h("option", { value: k, selected: k === guessType(e.notes) }, l))) }));
+  modal("Przenieś do naprawy", h("div", {},
+    h("div", { class: "form" }, field("Naprawa", target), field("Opis (nowa)", desc), field("Warsztat (nowa)", workshop), field("Kategoria (nowa)", cat)),
+    h("table", { style: "margin-top:12px" }, h("tbody", {}, rows.map((r) => h("tr", {}, h("td", {}, fmtDate(r.e.date)), h("td", {}, r.e.notes || ""), h("td", { class: "num" }, money(r.e.amount)), h("td", {}, r.type))))),
+  ), (close) => [
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      const items = rows.map((r) => ({ type: r.type.value, name: r.e.notes || r.e.vendor || ITEM_LABEL[r.type.value], partNumber: "", quantity: 1, unitPrice: r.e.amount || 0, partId: null }));
+      const existing = repairs.find((r) => r.id === target.value);
+      const id = existing ? existing.id : newId();
+      const repair = existing ? { ...existing, items: [...(existing.items || []), ...items] } : {
+        vehicleId: first.vehicleId, date: first.date, odometer: list.map((e) => e.odometer).find((o) => o) ?? null, doneBySelf: false,
+        workshop: workshop.value.trim(), categoryId: cat.value, description: desc.value.trim(), faultCodes: "", draft: true, items, notes: "",
+      };
+      const b = writeBatch(db);
+      b.set(userDoc("repairs", id), repairData(repair));
+      list.forEach((e) => { b.delete(userDoc("expenses", e.id)); markSkip(b, e, "repair"); });
+      b.commit().then(() => toast(`Przeniesiono ${list.length} pozycji do naprawy.`)).catch(log("toRepair"));
+      state.ui.expenses.selected.clear();
+      close();
+    } }, "Przenieś"),
+  ]);
+}
+
+// =====================================================================
+// Naprawy
+// =====================================================================
+
+function repairData(r) {
+  const items = (r.items || []).map((i) => ({ type: i.type, name: i.name || "", partNumber: i.partNumber || "", quantity: Number(i.quantity) || 0, unitPrice: Number(i.unitPrice) || 0, partId: i.partId || null }));
+  return {
+    vehicleId: r.vehicleId, date: r.date, odometer: r.odometer ?? null, doneBySelf: !!r.doneBySelf, workshop: r.workshop || "",
+    categoryId: r.categoryId || "", description: r.description || "", faultCodes: r.faultCodes || "", draft: !!r.draft,
+    items, total: repairTotal({ items }), notes: r.notes || "",
+  };
+}
+
+function saveRepair(r, prev) {
+  const id = r.id || newId();
+  const now = new Set((r.items || []).map((i) => i.partId).filter(Boolean));
+  const before = new Set(((prev && prev.items) || []).map((i) => i.partId).filter(Boolean));
+  const b = writeBatch(db);
+  b.set(userDoc("repairs", id), repairData(r));
+  now.forEach((p) => b.update(userDoc("parts", p), { status: "installed", repairId: id }));
+  before.forEach((p) => { if (!now.has(p)) b.update(userDoc("parts", p), { status: "stock", repairId: deleteField() }); });
+  b.commit().then(() => toast("Zapisano naprawę.")).catch(log("saveRepair"));
+  return id;
+}
+
+function deleteRepair(r) {
+  const b = writeBatch(db);
+  b.delete(userDoc("repairs", r.id));
+  (r.items || []).filter((i) => i.partId).forEach((i) => b.update(userDoc("parts", i.partId), { status: "stock", repairId: deleteField() }));
+  b.commit().catch(log("deleteRepair"));
+}
+
+function viewRepairs() {
+  const ui = (state.ui.repairs ||= { id: null, draft: null });
+  const repairs = forVehicle("repairs").sort((a, b) => (b.draft ? 1 : 0) - (a.draft ? 1 : 0) || b.date - a.date);
+  if (ui.id && !ui.draft) {
+    const r = repairs.find((x) => x.id === ui.id);
+    ui.draft = r ? structuredClone(r) : null;
+  }
+  const openRepair = (r) => { ui.id = r.id; ui.draft = structuredClone(r); render(); };
+  const list = h("div", { class: "panel", style: "padding:0" },
+    h("div", { style: "padding:12px" }, h("button", { class: "btn primary", onclick: () => {
+      ui.id = null;
+      ui.draft = { vehicleId: V().id, date: todayMs(), categoryId: "naprawy", items: [], draft: false, doneBySelf: false };
+      render();
+    } }, "+ Nowa naprawa")),
+    repairs.length ? repairs.map((r) => h("div", { class: "list-item" + (ui.draft && ui.draft.id === r.id ? " active" : ""), onclick: () => openRepair(r) },
+      h("div", { class: "t" }, r.description || catPath(r.categoryId)),
+      h("div", { class: "muted" }, `${fmtDate(r.date)} · ${r.doneBySelf ? "sam" : (r.workshop || "warsztat")} · ${money(repairTotal(r))}`),
+      r.draft ? h("span", { class: "chip warn" }, "do uzupełnienia") : null,
+    )) : h("div", { class: "empty" }, "Brak napraw."),
+  );
+  return [h("h1", {}, "Naprawy"), h("div", { class: "split" }, list, ui.draft ? repairEditor(ui) : h("div", { class: "panel empty" }, "Wybierz naprawę z listy albo dodaj nową."))];
+}
+
+function repairEditor(ui) {
+  const d = ui.draft;
+  const original = d.id ? state.data.repairs.find((r) => r.id === d.id) : null;
+  const inp = (key, attrs = {}) => h("input", { value: d[key] ?? "", oninput: (e) => { d[key] = e.target.value; }, ...attrs });
+  const totals = h("div", {});
+  const refreshTotals = () => {
+    const by = (t) => (d.items || []).filter((i) => i.type === t).reduce((s, i) => s + (Number(i.quantity) || 0) * (Number(i.unitPrice) || 0), 0);
+    totals.replaceChildren(
+      h("b", {}, `Koszt naprawy: ${money(repairTotal(d))}`),
+      h("span", { class: "muted" }, `  ·  robocizna ${money(by("labor"))} · części ${money(by("part"))} · materiały ${money(by("material"))}`),
+    );
+  };
+  refreshTotals();
+  const parts = forVehicle("parts");
+  const stock = parts.filter((p) => (p.status === "stock" || (d.id && p.repairId === d.id)) && !(d.items || []).some((i) => i.partId === p.id));
+
+  const itemRow = (it, idx) => {
+    const own = it.type === "own";
+    const part = own ? parts.find((p) => p.id === it.partId) : null;
+    const set = (k, parse) => (e) => { it[k] = parse ? parseNum(e.target.value) ?? 0 : e.target.value; refreshTotals(); };
+    return h("tr", {},
+      h("td", {}, own ? "Moja część" : h("select", { onchange: (e) => { it.type = e.target.value; refreshTotals(); } },
+        ["labor", "part", "material"].map((t) => h("option", { value: t, selected: t === it.type }, ITEM_LABEL[t])))),
+      h("td", {}, own ? h("span", {}, it.name, h("div", { class: "muted" }, part ? `kupiona ${fmtDate(part.date)} za ${money(part.price)}` : "")) : h("input", { value: it.name || "", oninput: set("name") })),
+      h("td", {}, own ? (it.partNumber || "") : h("input", { value: it.partNumber || "", oninput: set("partNumber") })),
+      h("td", { class: "num", style: "width:80px" }, h("input", { value: plain(it.quantity, Number(it.quantity) % 1 ? 2 : 0), oninput: set("quantity", true), style: "text-align:right" })),
+      h("td", { class: "num", style: "width:110px" }, own ? "—" : h("input", { value: plain(it.unitPrice), oninput: set("unitPrice", true), style: "text-align:right" })),
+      h("td", {}, h("button", { class: "link bad", onclick: () => { d.items.splice(idx, 1); render(); } }, "✕")),
+    );
+  };
+  const addItem = (type) => { d.items = d.items || []; d.items.push({ type, name: "", partNumber: "", quantity: 1, unitPrice: 0 }); render(); };
+  const ownSelect = h("select", {}, h("option", { value: "" }, "— część z magazynu —"), stock.map((p) => h("option", { value: p.id }, `${p.name} · ${fmtDate(p.date)} · ${money(p.price)}`)));
+  const attachments = d.id ? state.data.attachments.filter((a) => a.ownerId === d.id) : [];
+
+  return h("div", { class: "panel" },
+    h("div", { class: "form" },
+      field("Data", h("input", { type: "date", value: isoDate(d.date), onchange: (e) => { d.date = parseIso(e.target.value); } })),
+      field("Przebieg (km)", h("input", { value: d.odometer ?? "", oninput: (e) => { d.odometer = parseNum(e.target.value); } })),
+      field("Wykonał", h("select", { onchange: (e) => { d.doneBySelf = e.target.value === "self"; render(); } },
+        h("option", { value: "shop", selected: !d.doneBySelf }, "Warsztat"), h("option", { value: "self", selected: d.doneBySelf }, "Sam"))),
+      d.doneBySelf ? null : field("Warsztat", inp("workshop")),
+      field("Kategoria", h("select", { onchange: (e) => { d.categoryId = e.target.value; } }, categoryOptions(d.categoryId))),
+      field("Opis", inp("description")),
+      field("Kody OBD", inp("faultCodes")),
+      field("Notatka", inp("notes")),
+      field("Status", h("label", {}, h("input", { type: "checkbox", checked: d.draft, onchange: (e) => { d.draft = e.target.checked; } }), " do uzupełnienia (szkic)")),
+    ),
+    h("h2", { style: "margin-top:18px" }, "Pozycje"),
+    h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Rodzaj"), h("th", {}, "Nazwa"), h("th", {}, "Nr kat."), h("th", { class: "num" }, "Ilość"), h("th", { class: "num" }, "Cena jedn. brutto"), h("th", {}))),
+      h("tbody", {}, (d.items || []).map(itemRow)),
+    ),
+    h("div", { class: "toolbar", style: "margin-top:10px" },
+      h("button", { class: "btn", onclick: () => addItem("labor") }, "+ Robocizna"),
+      h("button", { class: "btn", onclick: () => addItem("part") }, "+ Część"),
+      h("button", { class: "btn", onclick: () => addItem("material") }, "+ Materiał"),
+      stock.length ? [ownSelect, h("button", { class: "btn", onclick: () => {
+        const p = stock.find((x) => x.id === ownSelect.value); if (!p) return;
+        d.items = d.items || []; d.items.push({ type: "own", name: p.name, partNumber: p.partNumber || "", quantity: p.quantity || 1, unitPrice: 0, partId: p.id }); render();
+      } }, "+ Moja część")] : null,
+    ),
+    totals,
+    h("p", { class: "muted" }, "Własne części są liczone w dniu zakupu, więc nie zwiększają kosztu naprawy."),
+    attachments.length ? [h("h2", {}, "Załączniki"), h("ul", {}, attachments.map((a) => h("li", {}, a.driveLink
+      ? h("a", { href: a.driveLink, target: "_blank", rel: "noopener" }, `${a.kind === "report" ? "Raport z warsztatu" : "Załącznik"} (${a.fileName || "plik"})`)
+      : h("span", { class: "muted" }, `${a.fileName || "plik"} – tylko na telefonie (jeszcze nie na Dysku)`))))] : null,
+    h("div", { class: "toolbar", style: "margin-top:16px" },
+      d.id ? h("button", { class: "btn danger", onclick: () => confirmDialog("Usunąć naprawę?", "Własne części wrócą do magazynu jako niezamontowane.", () => { deleteRepair(d); state.ui.repairs = { id: null, draft: null }; render(); }) }, "Usuń") : null,
+      h("span", { class: "spacer" }),
+      h("button", { class: "btn", onclick: () => { state.ui.repairs = { id: null, draft: null }; render(); } }, "Zamknij"),
+      h("button", { class: "btn primary", onclick: () => {
+        const bad = (d.items || []).some((i) => !String(i.name || "").trim());
+        if (bad) { toast("Każda pozycja musi mieć nazwę."); return; }
+        const id = saveRepair(d, original);
+        state.ui.repairs = { id, draft: null };
+      } }, "Zapisz"),
+    ),
+  );
+}
+
+// =====================================================================
+// Części
+// =====================================================================
+
+function viewParts() {
+  const parts = forVehicle("parts").sort((a, b) => b.date - a.date);
+  const repairs = Object.fromEntries(forVehicle("repairs").map((r) => [r.id, r]));
+  const status = (p) => {
+    if (p.status === "installed") { const r = repairs[p.repairId]; return r ? `zamontowana ${fmtDate(r.date)}${r.doneBySelf ? " · sam" : r.workshop ? " · " + r.workshop : ""}` : "zamontowana"; }
+    return p.status === "returned" ? "zwrócona" : "na stanie";
+  };
+  const row = (p) => h("tr", { class: "clickable", onclick: () => partModal(p) },
+    h("td", {}, fmtDate(p.date)), h("td", {}, p.name), h("td", {}, p.partNumber || ""), h("td", {}, catPath(p.categoryId)),
+    h("td", {}, p.vendor || ""), h("td", {}, h("span", { class: "chip" + (p.status === "stock" ? " accent" : "") }, status(p))), h("td", { class: "num" }, money(p.price)));
+  return [
+    h("h1", {}, "Części"),
+    h("div", { class: "toolbar" },
+      h("span", { class: "muted" }, `Na stanie: ${parts.filter((p) => p.status === "stock").length} · razem ${money(parts.filter((p) => p.status !== "returned").reduce((s, p) => s + (p.price || 0), 0))}`),
+      h("span", { class: "spacer" }),
+      h("button", { class: "btn primary", onclick: () => partModal({ vehicleId: V().id, date: todayMs(), quantity: 1, categoryId: "eksploatacja", status: "stock" }) }, "+ Zakup części")),
+    parts.length ? h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, ["Data zakupu", "Nazwa", "Nr kat.", "Kategoria", "Sprzedawca", "Status"].map((t) => h("th", {}, t)), h("th", { class: "num" }, "Kwota"))),
+      h("tbody", {}, parts.map(row)))) : h("div", { class: "empty" }, "Brak zakupów części."),
+  ];
+}
+
+function partModal(p) {
+  const date = h("input", { type: "date", value: isoDate(p.date) });
+  const name = h("input", { value: p.name || "" });
+  const nr = h("input", { value: p.partNumber || "" });
+  const qty = h("input", { value: plain(p.quantity ?? 1, (p.quantity ?? 1) % 1 ? 2 : 0) });
+  const price = h("input", { value: p.id ? plain(p.price) : "" });
+  const vendor = h("input", { value: p.vendor || "" });
+  const cat = h("select", {}, categoryOptions(p.categoryId));
+  const installed = p.status === "installed";
+  const returned = h("input", { type: "checkbox", checked: p.status === "returned", disabled: installed });
+  modal(p.id ? "Część" : "Zakup części", h("div", { class: "form" },
+    field("Data zakupu", date), field("Nazwa", name), field("Nr katalogowy", nr), field("Ilość", qty), field("Kwota razem (zł)", price),
+    field("Sprzedawca", vendor), field("Kategoria", cat),
+    field("Zwrócona", installed ? h("span", { class: "muted" }, "zamontowana – odepnij ją w naprawie") : returned),
+  ), (close) => [
+    p.id && !installed ? h("button", { class: "btn danger left", onclick: () => { close(); confirmDialog("Usunąć zakup?", "Tej operacji nie można cofnąć.", () => deleteDoc(userDoc("parts", p.id)).catch(log("delPart"))); } }, "Usuń") : null,
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      const pr = parseNum(price.value); const q = parseNum(qty.value);
+      if (pr === null || q === null || !name.value.trim()) { toast("Podaj nazwę, ilość i kwotę."); return; }
+      setDoc(userDoc("parts", p.id || newId()), {
+        vehicleId: p.vehicleId, date: parseIso(date.value), name: name.value.trim(), partNumber: nr.value.trim(), quantity: q, price: pr,
+        vendor: vendor.value.trim(), categoryId: cat.value, status: installed ? "installed" : returned.checked ? "returned" : "stock",
+        repairId: p.repairId || null, notes: p.notes || "",
+      }).catch(log("part"));
+      close();
+    } }, "Zapisz"),
+  ]);
+}
+
+// =====================================================================
+// Tankowania
+// =====================================================================
+
+function viewFuel() {
+  const fuels = forVehicle("fuel").sort((a, b) => b.date - a.date || b.odometer - a.odometer);
+  const cons = consumption(fuels);
+  const ui = (state.ui.fuel ||= { year: "" });
+  const years = [...new Set(fuels.map((f) => monthKey(f.date).slice(0, 4)))].sort().reverse();
+  const list = fuels.filter((f) => !ui.year || monthKey(f.date).startsWith(ui.year));
+  return [
+    h("h1", {}, "Tankowania"),
+    h("div", { class: "toolbar" },
+      h("select", { onchange: (e) => { ui.year = e.target.value; render(); } }, h("option", { value: "" }, "Wszystkie lata"), years.map((y) => h("option", { value: y, selected: y === ui.year }, y))),
+      h("span", { class: "muted" }, `${list.length} tankowań · ${num(list.reduce((s, f) => s + (f.liters || 0), 0))} l · ${money(list.reduce((s, f) => s + (f.total || 0), 0))}`),
+      cons.avg ? h("span", { class: "muted" }, ` · średnio ${num(cons.avg)} l/100 km`) : null,
+      h("span", { class: "spacer" }),
+      h("button", { class: "btn primary", onclick: () => fuelModal({ vehicleId: V().id, date: todayMs(), fullTank: true, refundStatus: "pending", payer: "me" }) }, "+ Tankowanie"),
+    ),
+    list.length ? h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Data"), h("th", { class: "num" }, "Przebieg"), h("th", { class: "num" }, "Litry"), h("th", { class: "num" }, "Cena/l"),
+        h("th", { class: "num" }, "Kwota"), h("th", { class: "num" }, "l/100 km"), h("th", {}, "Do pełna"), h("th", {}, "Koszt pokrywa / zwrot"), h("th", {}, "Stacja"))),
+      h("tbody", {}, list.map((f) => h("tr", { class: "clickable", onclick: () => fuelModal(f) },
+        h("td", {}, fmtDate(f.date)), h("td", { class: "num" }, num(f.odometer, 0)), h("td", { class: "num" }, num(f.liters)), h("td", { class: "num" }, num(f.pricePerLiter, 2)),
+        h("td", { class: "num" }, money(f.total)), h("td", { class: "num" }, cons.per[f.id] ? num(cons.per[f.id]) : ""), h("td", {}, f.fullTank === false ? "nie" : "tak"),
+        h("td", {}, h("span", { class: "chip" + (f.refundStatus === "pending" ? " accent" : "") }, f.refundStatus === "none" || !f.refundStatus ? "prywatnie" : "pracodawca · " + REFUND_LABEL[f.refundStatus])),
+        h("td", {}, f.station || ""),
+      ))))) : h("div", { class: "empty" }, "Brak tankowań."),
+  ];
+}
+
+function fuelModal(f) {
+  const date = h("input", { type: "date", value: isoDate(f.date) });
+  const odo = h("input", { value: f.odometer || "" });
+  const liters = h("input", { value: f.id ? plain(f.liters) : "" });
+  const price = h("input", { value: f.id ? plain(f.pricePerLiter, 3) : "" });
+  const total = h("input", { value: f.id ? plain(f.total) : "" });
+  const full = h("input", { type: "checkbox", checked: f.fullTank !== false });
+  const covers = h("select", {}, h("option", { value: "employer", selected: f.refundStatus !== "none" }, "Pracodawca (zwrot za fakturę)"), h("option", { value: "me", selected: f.refundStatus === "none" }, "Ja (prywatnie)"));
+  const station = h("input", { value: f.station || "" });
+  const notes = h("input", { value: f.notes || "" });
+  modal(f.id ? "Tankowanie" : "Nowe tankowanie", h("div", { class: "form" },
+    field("Data", date), field("Przebieg (km)", odo), field("Litry", liters), field("Cena za litr", price), field("Kwota (zł)", total),
+    field("Do pełna", full), field("Koszt pokrywa", covers), field("Stacja", station), field("Notatka", notes),
+    f.id && f.refundStatus !== "none" ? field("Status zwrotu", h("span", {}, REFUND_LABEL[f.refundStatus] || "")) : null,
+  ), (close) => [
+    f.id ? h("button", { class: "btn danger left", onclick: () => { close(); confirmDialog("Usunąć tankowanie?", "Tej operacji nie można cofnąć.", () => deleteDoc(userDoc("fuel", f.id)).catch(log("delFuel"))); } }, "Usuń") : null,
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      let l = parseNum(liters.value), p = parseNum(price.value), t = parseNum(total.value);
+      if (l === null && p && t) l = t / p;
+      if (p === null && l && t) p = t / l;
+      if (t === null && l && p) t = l * p;
+      const o = parseNum(odo.value);
+      if (!l || !p || !t || !o) { toast("Podaj przebieg i dwie z trzech wartości: litry, cena, kwota."); return; }
+      const keep = f.refundStatus === "submitted" || f.refundStatus === "refunded";
+      const status = covers.value === "me" ? "none" : keep ? f.refundStatus : "pending";
+      setDoc(userDoc("fuel", f.id || newId()), {
+        vehicleId: f.vehicleId, date: parseIso(date.value), odometer: Math.round(o), liters: l, pricePerLiter: p, total: t,
+        fullTank: full.checked, fuelType: f.fuelType || "", station: station.value.trim(), payer: "me",
+        refundStatus: status, settlementId: status === f.refundStatus ? (f.settlementId || null) : null, notes: notes.value.trim(),
+      }).catch(log("fuel"));
+      close();
+    } }, "Zapisz"),
+  ]);
+}
+
+// =====================================================================
+// Zwroty za paliwo
+// =====================================================================
+
+function viewRefunds() {
+  const ui = (state.ui.refunds ||= { selected: null });
+  const fuels = forVehicle("fuel");
+  const pending = fuels.filter((f) => f.refundStatus === "pending").sort((a, b) => a.date - b.date);
+  if (!ui.selected) ui.selected = new Set(pending.map((f) => f.id));
+  const settlements = forVehicle("settlements").sort((a, b) => b.submittedDate - a.submittedDate);
+  const chosen = pending.filter((f) => ui.selected.has(f.id));
+  const date = h("input", { type: "date", value: isoDate(todayMs()) });
+  const note = h("input", { placeholder: "Notatka, np. wyjazd" });
+  const refundedSum = settlements.filter((s) => s.refunded).reduce((s, x) => s + (x.refundAmount ?? x.total), 0);
+
+  return [
+    h("h1", {}, "Zwroty za paliwo"),
+    h("div", { class: "cards" },
+      card("Do oddania", money(pending.reduce((s, f) => s + f.total, 0)), `${pending.length} faktur`),
+      card("Czeka na zwrot", money(settlements.filter((s) => !s.refunded).reduce((s, x) => s + x.total, 0)), "faktury oddane"),
+      card("Zwrócono łącznie", money(refundedSum), `${settlements.filter((s) => s.refunded).length} rozliczeń`),
+    ),
+    pending.length ? h("div", { class: "panel" },
+      h("h2", {}, "Oddaję faktury"),
+      h("table", {}, h("tbody", {}, pending.map((f) => h("tr", {},
+        h("td", { style: "width:30px" }, h("input", { type: "checkbox", checked: ui.selected.has(f.id), onchange: (e) => { e.target.checked ? ui.selected.add(f.id) : ui.selected.delete(f.id); render(); } })),
+        h("td", {}, fmtDate(f.date)), h("td", {}, `${num(f.liters)} l`), h("td", {}, f.station || ""), h("td", { class: "num" }, money(f.total)))))),
+      h("div", { class: "toolbar", style: "margin-top:10px" }, "Data oddania:", date, note, h("span", { class: "spacer" }),
+        h("b", {}, money(chosen.reduce((s, f) => s + f.total, 0))),
+        h("button", { class: "btn primary", disabled: !chosen.length, onclick: () => {
+          const id = newId(); const b = writeBatch(db);
+          b.set(userDoc("settlements", id), { vehicleId: V().id, submittedDate: parseIso(date.value), note: note.value.trim(), fuelIds: chosen.map((f) => f.id),
+            total: chosen.reduce((s, f) => s + f.total, 0), refunded: false, refundDate: null, refundAmount: null });
+          chosen.forEach((f) => b.update(userDoc("fuel", f.id), { refundStatus: "submitted", settlementId: id }));
+          b.commit().catch(log("settlement")); ui.selected = null;
+        } }, "Zapisz rozliczenie")),
+    ) : null,
+    h("div", { class: "panel" }, h("h2", {}, "Rozliczenia"),
+      settlements.length ? h("table", {},
+        h("thead", {}, h("tr", {}, h("th", {}, "Oddane"), h("th", {}, "Faktur"), h("th", {}, "Notatka"), h("th", { class: "num" }, "Kwota"), h("th", {}, "Zwrot"), h("th", {}))),
+        h("tbody", {}, settlements.map((s) => h("tr", {},
+          h("td", {}, fmtDate(s.submittedDate)), h("td", {}, (s.fuelIds || []).length), h("td", {}, s.note || ""), h("td", { class: "num" }, money(s.total)),
+          h("td", {}, s.refunded ? h("span", { class: "ok" }, `${fmtDate(s.refundDate)} · ${money(s.refundAmount ?? s.total)}`) : h("span", { class: "chip accent" }, "czeka")),
+          h("td", {}, s.refunded ? null : h("button", { class: "btn", onclick: () => refundModal(s) }, "Zwrot otrzymany")),
+        )))) : h("p", { class: "muted" }, "Brak rozliczeń."),
+    ),
+  ];
+}
+
+function refundModal(s) {
+  const date = h("input", { type: "date", value: isoDate(todayMs()) });
+  const amount = h("input", { value: plain(s.total) });
+  modal("Zwrot otrzymany", h("div", { class: "form" }, field("Data zwrotu", date), field("Kwota (zł)", amount)), (close) => [
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      const a = parseNum(amount.value); if (a === null) return;
+      const b = writeBatch(db);
+      b.update(userDoc("settlements", s.id), { refunded: true, refundDate: parseIso(date.value), refundAmount: a });
+      (s.fuelIds || []).forEach((id) => { if (state.data.fuel.some((f) => f.id === id)) b.update(userDoc("fuel", id), { refundStatus: "refunded" }); });
+      b.commit().catch(log("refund")); close();
+    } }, "Zapisz"),
+  ]);
+}
+
+// =====================================================================
+// Ryczałt
+// =====================================================================
+
+function viewAllowance() {
+  const by = Object.fromEntries(state.data.allowances.map((a) => [a.id, a]));
+  const months = [...new Set([...dueMonths(), ...state.data.allowances.map((a) => a.id)])].sort().reverse();
+  const overdue = overdueMonths();
+  const plans = [...state.data.allowancePlans].sort((a, b) => (b.fromMonth > a.fromMonth ? 1 : -1));
+  return [
+    h("h1", {}, "Ryczałt"),
+    h("div", { class: "grid2" },
+      h("div", { class: "panel" }, h("h2", {}, "Plan ryczałtu"),
+        plans.length ? h("table", {}, h("tbody", {}, plans.map((p) => h("tr", { class: "clickable", onclick: () => planModal(p) },
+          h("td", {}, `${monthLabel(p.fromMonth)} – ${p.toMonth ? monthLabel(p.toMonth) : "bez końca"}`),
+          h("td", { class: "muted" }, p.note || ""), h("td", { class: "num" }, money(p.amount) + "/mies."))))) : h("p", { class: "muted" }, "Brak okresów – przypomnienia działają tylko w zaplanowanych miesiącach."),
+        h("button", { class: "btn", style: "margin-top:10px", onclick: () => planModal({ fromMonth: monthKey(todayMs()), amount: 1000 }) }, "+ Okres"),
+      ),
+      h("div", { class: "cards", style: "align-content:start" },
+        card("Do pobrania", overdue.length ? money(overdue.reduce((s, m) => s + (planFor(m)?.amount || 0), 0)) : "0 zł", overdue.map(monthLabel).join(", ") || "wszystko pobrane"),
+        card(`Pobrano w ${new Date().getFullYear()}`, money(state.data.allowances.filter((a) => a.received && a.id.startsWith(String(new Date().getFullYear()))).reduce((s, a) => s + (a.amount || 0), 0)), ""),
+      ),
+    ),
+    h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Miesiąc"), h("th", {}, "Stan"), h("th", { class: "num" }, "Kwota"), h("th", {}, "Notatka"), h("th", {}))),
+      h("tbody", {}, months.map((m) => {
+        const a = by[m]; const plan = planFor(m);
+        const stan = a?.notApplicable ? h("span", { class: "muted" }, "nie przysługuje") : a?.received ? h("span", { class: "ok" }, "pobrany " + fmtDate(a.receivedDate)) : plan ? h("span", { class: "chip accent" }, "do pobrania") : h("span", { class: "muted" }, "poza planem");
+        return h("tr", {},
+          h("td", {}, monthLabel(m)), h("td", {}, stan), h("td", { class: "num" }, a?.notApplicable ? "—" : money(a?.received ? a.amount : plan?.amount)),
+          h("td", { class: "muted" }, a?.note || ""),
+          h("td", {}, a?.received || a?.notApplicable
+            ? h("button", { class: "link", onclick: () => deleteDoc(userDoc("allowances", m)).catch(log("allow")) }, "cofnij")
+            : [h("button", { class: "btn", onclick: () => allowanceModal(m, plan) }, "Pobrany"), " ",
+               h("button", { class: "link", onclick: () => setDoc(userDoc("allowances", m), { amount: 0, received: false, receivedDate: null, note: "", notApplicable: true }).catch(log("allow")) }, "nie przysługuje")]),
+        );
+      })),
+    )),
+  ];
+}
+
+function allowanceModal(m, plan) {
+  const date = h("input", { type: "date", value: isoDate(todayMs()) });
+  const amount = h("input", { value: plain(plan?.amount ?? 0) });
+  const note = h("input", {});
+  modal(`Ryczałt: ${monthLabel(m)}`, h("div", { class: "form" }, field("Data pobrania", date), field("Kwota (zł)", amount), field("Notatka", note)), (close) => [
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      const a = parseNum(amount.value); if (a === null) return;
+      setDoc(userDoc("allowances", m), { amount: a, received: true, receivedDate: parseIso(date.value), note: note.value.trim(), notApplicable: false }).catch(log("allow"));
+      close();
+    } }, "Zapisz"),
+  ]);
+}
+
+function planModal(p) {
+  const from = h("input", { type: "month", value: p.fromMonth || monthKey(todayMs()) });
+  const hasEnd = h("input", { type: "checkbox", checked: !!p.toMonth });
+  const to = h("input", { type: "month", value: p.toMonth || p.fromMonth || monthKey(todayMs()) });
+  const amount = h("input", { value: plain(p.amount ?? 1000) });
+  const note = h("input", { value: p.note || "" });
+  modal(p.id ? "Okres ryczałtu" : "Nowy okres ryczałtu", h("div", {},
+    h("div", { class: "form" }, field("Od miesiąca", from), field("Okres zakończony", hasEnd), field("Do miesiąca", to), field("Kwota miesięczna", amount), field("Notatka", note)),
+    h("p", { class: "muted" }, "Zmiana stawki: zakończ obecny okres i dodaj nowy. Zmiana pracy: ustaw koniec okresu – przypomnienia ustaną."),
+  ), (close) => [
+    p.id ? h("button", { class: "btn danger left", onclick: () => { close(); deleteDoc(userDoc("allowancePlans", p.id)).catch(log("plan")); } }, "Usuń") : null,
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      const a = parseNum(amount.value); if (a === null || !from.value) return;
+      if (hasEnd.checked && to.value < from.value) { toast("Koniec przed początkiem okresu."); return; }
+      setDoc(userDoc("allowancePlans", p.id || newId()), { fromMonth: from.value, toMonth: hasEnd.checked ? to.value : null, amount: a, note: note.value.trim() }).catch(log("plan"));
+      close();
+    } }, "Zapisz"),
+  ]);
+}
+
+// =====================================================================
+// Statystyki
+// =====================================================================
+
+const PALETTE = ["#1e4e8c", "#3f8fd2", "#8fb9e6", "#1f8a5b", "#7cc4a0", "#b7791f", "#e0b25c", "#8e5aa8", "#c0392b", "#6b7587", "#2d3e57", "#d17a9e"];
+
+function viewStats() {
+  const ui = (state.ui.stats ||= { year: String(new Date().getFullYear()) });
+  const costsAll = costEntries();
+  const years = [...new Set(costsAll.map((c) => monthKey(c.date).slice(0, 4)))].sort().reverse();
+  const inYear = (ms) => !ui.year || monthKey(ms).startsWith(ui.year);
+  const costs = costsAll.filter((c) => inYear(c.date));
+  const gross = costs.reduce((s, c) => s + c.amount, 0);
+  const refunds = forVehicle("settlements").filter((s) => s.refunded && inYear(s.refundDate)).reduce((s, x) => s + (x.refundAmount ?? x.total), 0);
+  const allowance = state.data.allowances.filter((a) => a.received && (!ui.year || a.id.startsWith(ui.year))).reduce((s, a) => s + (a.amount || 0), 0);
+  const own = gross - refunds - allowance;
+  const fuels = forVehicle("fuel").filter((f) => inYear(f.date));
+  const odos = [...fuels.map((f) => f.odometer), ...forVehicle("repairs").filter((r) => inYear(r.date)).map((r) => r.odometer)].filter((x) => x > 0);
+  const km = odos.length > 1 ? Math.max(...odos) - Math.min(...odos) : 0;
+  const cons = consumption(fuels);
+  const selfRepairs = forVehicle("repairs").filter((r) => r.doneBySelf && inYear(r.date)).length;
+
+  const groups = {};
+  costs.forEach((c) => { groups[c.group] = (groups[c.group] || 0) + c.amount; });
+  const groupNames = Object.keys(groups).sort((a, b) => groups[b] - groups[a]);
+  const months = ui.year ? Array.from({ length: 12 }, (_, i) => `${ui.year}-${String(i + 1).padStart(2, "0")}`) : [...new Set(costs.map((c) => monthKey(c.date)))].sort();
+
+  const c1 = h("canvas"), c2 = h("canvas"), c3 = h("canvas");
+  setTimeout(() => {
+    charts.push(new Chart(c1, {
+      type: "bar",
+      data: { labels: months.map((m) => ui.year ? MONTHS[Number(m.slice(5)) - 1].slice(0, 3) : m),
+        datasets: groupNames.map((g, i) => ({ label: g, stack: "s", backgroundColor: PALETTE[i % PALETTE.length],
+          data: months.map((m) => costs.filter((c) => c.group === g && monthKey(c.date) === m).reduce((s, c) => s + c.amount, 0)) })) },
+      options: { maintainAspectRatio: false, plugins: { legend: { position: "bottom" } }, scales: { x: { stacked: true }, y: { stacked: true, ticks: { callback: (x) => num(x, 0) + " zł" } } } },
+    }));
+    charts.push(new Chart(c2, {
+      type: "doughnut",
+      data: { labels: groupNames, datasets: [{ data: groupNames.map((g) => groups[g]), backgroundColor: groupNames.map((_, i) => PALETTE[i % PALETTE.length]) }] },
+      options: { maintainAspectRatio: false, plugins: { legend: { position: "right" }, tooltip: { callbacks: { label: (ctx) => `${ctx.label}: ${money(ctx.raw)}` } } } },
+    }));
+    const sorted = [...fuels].sort((a, b) => a.date - b.date);
+    charts.push(new Chart(c3, {
+      type: "line",
+      data: { labels: sorted.map((f) => fmtDate(f.date)), datasets: [
+        { label: "Spalanie l/100 km", data: sorted.map((f) => cons.per[f.id] ?? null), borderColor: "#1e4e8c", spanGaps: true, yAxisID: "y" },
+        { label: "Cena zł/l", data: sorted.map((f) => f.pricePerLiter), borderColor: "#b7791f", yAxisID: "y1" },
+      ] },
+      options: { maintainAspectRatio: false, plugins: { legend: { position: "bottom" } }, scales: { y: { position: "left" }, y1: { position: "right", grid: { drawOnChartArea: false } } } },
+    }));
+  });
+
+  return [
+    h("h1", {}, "Statystyki"),
+    h("div", { class: "toolbar" }, h("select", { onchange: (e) => { ui.year = e.target.value; render(); } },
+      h("option", { value: "" }, "Cały okres"), years.map((y) => h("option", { value: y, selected: y === ui.year }, y)))),
+    h("div", { class: "cards" },
+      card("Koszty brutto", money(gross), "paliwo, wydatki, naprawy, części"),
+      card("Zwroty za paliwo", money(refunds), "otrzymane od pracodawcy"),
+      card("Ryczałt", money(allowance), "pobrany"),
+      card("Koszt własny", money(own), own < 0 ? "pracodawca pokrywa więcej niż koszty" : "po odjęciu zwrotów i ryczałtu"),
+      card("Koszt 1 km", km ? money(gross / km) : "—", km ? `brutto · własny ${money(own / km)} · ${num(km, 0)} km` : "za mało danych o przebiegu"),
+      card("Spalanie", cons.avg ? num(cons.avg) + " l/100" : "—", selfRepairs ? `naprawy samodzielne: ${selfRepairs}` : ""),
+    ),
+    h("div", { class: "panel" }, h("h2", {}, "Koszty w miesiącach"), h("div", { class: "chart-box" }, c1)),
+    h("div", { class: "grid2" },
+      h("div", { class: "panel" }, h("h2", {}, "Podział kosztów"), h("div", { class: "chart-box" }, c2)),
+      h("div", { class: "panel" }, h("h2", {}, "Spalanie i cena paliwa"), h("div", { class: "chart-box" }, c3)),
+    ),
+    h("div", { class: "panel" }, h("h2", {}, "Według kategorii"), h("table", {}, h("tbody", {},
+      groupNames.map((g) => h("tr", {}, h("td", {}, g), h("td", { class: "num" }, money(groups[g])), h("td", { class: "num muted" }, gross ? num(groups[g] * 100 / gross, 1) + " %" : ""))),
+    ))),
+  ];
+}

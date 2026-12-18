@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AUTO</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <div id="login" class="login hidden">
+    <div class="login-box">
+      <div class="logo">AUTO</div>
+      <p>Koszty auta pod kontrolą</p>
+      <button id="loginBtn" class="btn primary">Zaloguj przez Google</button>
+      <p id="loginError" class="error"></p>
+    </div>
+  </div>
+  <div id="app" class="app hidden">
+    <aside class="sidebar">
+      <div class="logo">AUTO</div>
+      <select id="vehicleSelect" class="vehicle"></select>
+      <nav id="nav"></nav>
+      <div class="sidebar-foot">
+        <span id="userEmail"></span>
+        <button id="logoutBtn" class="link">Wyloguj</button>
+      </div>
+    </aside>
+    <main id="main"></main>
+  </div>
+  <div id="modalRoot"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
