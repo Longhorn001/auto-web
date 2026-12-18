@@ -74,3 +74,5 @@ td input, td select { width: 100%; }
 .error { color: var(--bad); }
 .chart-box { position: relative; height: 300px; }
 .empty { color: var(--muted); padding: 24px; text-align: center; }
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: var(--ink); }

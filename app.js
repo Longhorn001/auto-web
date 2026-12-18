@@ -212,6 +212,49 @@ function render() {
 }
 
 // =====================================================================
+// Sortowanie i wyszukiwanie w tabelach
+// =====================================================================
+
+/** Sortowanie: kolumny { label, sort: (r) => wartość, num? }. Stan w state.ui.sort[id]. */
+function sortRows(id, rows, cols, defCol = 0, defDir = -1) {
+  const st = ((state.ui.sort ||= {})[id] ||= { col: defCol, dir: defDir });
+  const col = cols[st.col];
+  if (!col || !col.sort) return rows;
+  const val = (r) => { const v = col.sort(r); return v === null || v === undefined || v === "" ? null : v; };
+  return [...rows].sort((a, b) => {
+    const x = val(a), y = val(b);
+    if (x === null && y === null) return 0;
+    if (x === null) return 1;
+    if (y === null) return -1;
+    const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y), "pl", { numeric: true });
+    return c * st.dir;
+  });
+}
+function sortHead(id, cols, first = null, defCol = 0, defDir = -1) {
+  const st = ((state.ui.sort ||= {})[id] ||= { col: defCol, dir: defDir });
+  return h("thead", {}, h("tr", {}, first, cols.map((c, i) => h("th", {
+    class: (c.num ? "num " : "") + (c.sort ? "sortable" : ""),
+    onclick: c.sort ? () => { if (st.col === i) st.dir = -st.dir; else { st.col = i; st.dir = c.num || c.date ? -1 : 1; } render(); } : null,
+  }, c.label, c.sort && st.col === i ? (st.dir > 0 ? " ▲" : " ▼") : ""))));
+}
+/** Pole wyszukiwania działające w trakcie pisania (zachowuje kursor po odświeżeniu). */
+function searchBox(id, placeholder) {
+  const ui = ((state.ui.search ||= {})[id] ||= { q: "" });
+  if (ui.refocus) {
+    ui.refocus = false;
+    setTimeout(() => { const el = document.getElementById("search-" + id); if (el) { el.focus(); el.setSelectionRange(ui.caret ?? el.value.length, ui.caret ?? el.value.length); } });
+  }
+  return h("input", { id: "search-" + id, type: "search", placeholder, value: ui.q, style: "min-width:260px",
+    oninput: (e) => { ui.q = e.target.value; ui.caret = e.target.selectionStart; clearTimeout(ui.timer); ui.timer = setTimeout(() => { ui.refocus = true; render(); }, 200); } });
+}
+function searchFilter(id, rows, textFn) {
+  const q = (((state.ui.search ||= {})[id] ||= { q: "" }).q || "").toLowerCase();
+  const words = q.split(/\s+/).filter(Boolean);
+  if (!words.length) return rows;
+  return rows.filter((r) => { const t = textFn(r).toLowerCase(); return words.every((w) => t.includes(w) || t.includes(w.replace(".", ","))); });
+}
+
+// =====================================================================
 // Modal
 // =====================================================================
 
@@ -351,19 +394,19 @@ function card(label, value, sub) {
 // =====================================================================
 
 function viewExpenses() {
-  const ui = (state.ui.expenses ||= { year: "", cat: "", q: "", selected: new Set() });
+  const ui = (state.ui.expenses ||= { year: "", cat: "", selected: new Set() });
   const all = forVehicle("expenses");
   const years = [...new Set(all.map((e) => monthKey(e.date).slice(0, 4)))].sort().reverse();
-  const words = ui.q.toLowerCase().split(/\s+/).filter(Boolean);
-  if (ui.refocus) {
-    ui.refocus = false;
-    setTimeout(() => { const el = document.getElementById("expSearch"); if (el) { el.focus(); el.setSelectionRange(ui.caret ?? el.value.length, ui.caret ?? el.value.length); } });
-  }
-  const list = all
+  const cols = [
+    { label: "Data", sort: (e) => e.date, date: true }, { label: "Kategoria", sort: (e) => catPath(e.categoryId) },
+    { label: "Opis", sort: (e) => e.notes || "" }, { label: "Sprzedawca", sort: (e) => e.vendor || "" }, { label: "Kwota", sort: (e) => e.amount, num: true },
+  ];
+  const filtered = searchFilter("expenses", all, (e) => `${e.notes} ${e.vendor} ${catPath(e.categoryId)} ${fmtDate(e.date)} ${plain(e.amount)} ${money(e.amount)}`);
+  const list = filtered
     .filter((e) => !ui.year || monthKey(e.date).startsWith(ui.year))
     .filter((e) => !ui.cat || e.categoryId === ui.cat || catById()[e.categoryId]?.parentId === ui.cat)
-    .filter((e) => { const t = `${e.notes} ${e.vendor} ${catPath(e.categoryId)} ${fmtDate(e.date)} ${plain(e.amount)} ${money(e.amount)}`.toLowerCase(); return words.every((w) => t.includes(w) || t.includes(w.replace(".", ","))); })
-    .sort((a, b) => b.date - a.date);
+  ;
+  const sorted = sortRows("expenses", list, cols);
   // zaznaczenie tylko w obrębie widocznych
   for (const id of [...ui.selected]) if (!list.some((e) => e.id === id)) ui.selected.delete(id);
   const selected = list.filter((e) => ui.selected.has(e.id));
@@ -373,11 +416,7 @@ function viewExpenses() {
       h("option", { value: "" }, "Wszystkie lata"), years.map((y) => h("option", { value: y, selected: y === ui.year }, y))),
     h("select", { onchange: (e) => { ui.cat = e.target.value; render(); } },
       h("option", { value: "" }, "Wszystkie kategorie"), categoryOptions(ui.cat)),
-    h("input", { id: "expSearch", type: "search", placeholder: "Szukaj: opis, sprzedawca, kategoria, kwota…", value: ui.q, style: "min-width:280px",
-      oninput: (e) => {
-        ui.q = e.target.value; ui.caret = e.target.selectionStart;
-        clearTimeout(ui.timer); ui.timer = setTimeout(() => { ui.refocus = true; render(); }, 200);
-      } }),
+    searchBox("expenses", "Szukaj: opis, sprzedawca, kategoria, kwota…"),
     h("span", { class: "spacer" }),
     h("span", { class: "muted" }, `${list.length} pozycji · ${money(list.reduce((s, e) => s + e.amount, 0))}`),
     h("button", { class: "btn primary", onclick: () => expenseModal({ vehicleId: V().id, date: todayMs(), categoryId: "", amount: null }) }, "+ Wydatek"),
@@ -395,10 +434,8 @@ function viewExpenses() {
 
   const allChecked = list.length > 0 && selected.length === list.length;
   const table = h("div", { class: "table-wrap" }, h("table", {},
-    h("thead", {}, h("tr", {},
-      h("th", {}, h("input", { type: "checkbox", checked: allChecked, onchange: (e) => { if (e.target.checked) list.forEach((x) => ui.selected.add(x.id)); else ui.selected.clear(); render(); } })),
-      h("th", {}, "Data"), h("th", {}, "Kategoria"), h("th", {}, "Opis"), h("th", {}, "Sprzedawca"), h("th", { class: "num" }, "Kwota"))),
-    h("tbody", {}, list.map((e) => h("tr", { class: "clickable" + (ui.selected.has(e.id) ? " selected" : "") },
+    sortHead("expenses", cols, h("th", {}, h("input", { type: "checkbox", checked: allChecked, onchange: (e) => { if (e.target.checked) list.forEach((x) => ui.selected.add(x.id)); else ui.selected.clear(); render(); } }))),
+    h("tbody", {}, sorted.map((e) => h("tr", { class: "clickable" + (ui.selected.has(e.id) ? " selected" : "") },
       h("td", { onclick: (ev) => ev.stopPropagation() }, h("input", { type: "checkbox", checked: ui.selected.has(e.id), onchange: (ev) => { ev.target.checked ? ui.selected.add(e.id) : ui.selected.delete(e.id); render(); } })),
       h("td", { onclick: () => expenseModal(e) }, fmtDate(e.date)),
       h("td", { onclick: (ev) => ev.stopPropagation() }, h("select", { onchange: (ev) => saveExpense({ ...e, categoryId: ev.target.value }) }, categoryOptions(e.categoryId))),
@@ -587,7 +624,8 @@ function repairEditor(ui) {
   };
   refreshTotals();
   const parts = forVehicle("parts");
-  const stock = parts.filter((p) => (p.status === "stock" || (d.id && p.repairId === d.id)) && !(d.items || []).some((i) => i.partId === p.id));
+  const repairIds = new Set(state.data.repairs.map((r) => r.id));
+  const stock = parts.filter((p) => (p.status === "stock" || (p.status === "installed" && !(p.repairId && repairIds.has(p.repairId))) || (d.id && p.repairId === d.id)) && !(d.items || []).some((i) => i.partId === p.id));
 
   const itemRow = (it, idx) => {
     const own = it.type === "own";
@@ -604,7 +642,7 @@ function repairEditor(ui) {
     );
   };
   const addItem = (type) => { d.items = d.items || []; d.items.push({ type, name: "", partNumber: "", quantity: 1, unitPrice: 0 }); render(); };
-  const ownSelect = h("select", {}, h("option", { value: "" }, "— część z magazynu —"), stock.map((p) => h("option", { value: p.id }, `${p.name} · ${fmtDate(p.date)} · ${money(p.price)}`)));
+  const ownSelect = h("select", {}, h("option", { value: "" }, "— część z magazynu lub zamontowana bez naprawy —"), stock.map((p) => h("option", { value: p.id }, `${p.name} · ${fmtDate(p.date)} · ${money(p.price)}`)));
   const attachments = d.id ? state.data.attachments.filter((a) => a.ownerId === d.id) : [];
 
   return h("div", { class: "panel" },
@@ -657,29 +695,82 @@ function repairEditor(ui) {
 // Części
 // =====================================================================
 
+function partStatusText(p, repairs) {
+  if (p.repairId && repairs[p.repairId]) { const r = repairs[p.repairId]; return `zamontowana ${fmtDate(r.date)}`; }
+  return p.status === "installed" ? "zamontowana" : p.status === "returned" ? "zwrócona" : "na stanie";
+}
+const repairLabel = (r) => `${fmtDate(r.date)} · ${r.description || r.workshop || "naprawa"}`;
+
+/** Przypina części do naprawy (lub odpina, gdy repairId puste); aktualizuje pozycje napraw i status części. */
+function assignParts(parts, repairId, statusIfNone = null) {
+  const repairs = Object.fromEntries(state.data.repairs.map((r) => [r.id, structuredClone(r)]));
+  const touched = new Set();
+  const b = writeBatch(db);
+  for (const p of parts) {
+    if (p.repairId && p.repairId !== repairId && repairs[p.repairId]) {
+      repairs[p.repairId].items = (repairs[p.repairId].items || []).filter((i) => i.partId !== p.id);
+      touched.add(p.repairId);
+    }
+    if (repairId && repairs[repairId] && !(repairs[repairId].items || []).some((i) => i.partId === p.id)) {
+      repairs[repairId].items = [...(repairs[repairId].items || []), { type: "own", name: p.name, partNumber: p.partNumber || "", quantity: p.quantity || 1, unitPrice: 0, partId: p.id }];
+      touched.add(repairId);
+    }
+    b.update(userDoc("parts", p.id), repairId ? { status: "installed", repairId } : { status: statusIfNone || p.status || "stock", repairId: deleteField() });
+  }
+  touched.forEach((id) => b.set(userDoc("repairs", id), repairData(repairs[id])));
+  return b.commit().catch(log("assignParts"));
+}
+
 function viewParts() {
-  const parts = forVehicle("parts").sort((a, b) => b.date - a.date);
+  const ui = (state.ui.parts ||= { selected: new Set(), status: "" });
+  const all = forVehicle("parts");
   const repairs = Object.fromEntries(forVehicle("repairs").map((r) => [r.id, r]));
-  const status = (p) => {
-    if (p.status === "installed") { const r = repairs[p.repairId]; return r ? `zamontowana ${fmtDate(r.date)}${r.doneBySelf ? " · sam" : r.workshop ? " · " + r.workshop : ""}` : "zamontowana"; }
-    return p.status === "returned" ? "zwrócona" : "na stanie";
-  };
-  const row = (p) => h("tr", { class: "clickable", onclick: () => partModal(p) },
-    h("td", {}, fmtDate(p.date)), h("td", {}, p.name), h("td", {}, p.partNumber || ""), h("td", {}, catPath(p.categoryId)),
-    h("td", {}, p.vendor || ""), h("td", {}, h("span", { class: "chip" + (p.status === "stock" ? " accent" : "") }, status(p))), h("td", { class: "num" }, money(p.price)));
+  const cols = [
+    { label: "Data zakupu", sort: (p) => p.date, date: true }, { label: "Nazwa", sort: (p) => p.name || "" }, { label: "Nr kat.", sort: (p) => p.partNumber || "" },
+    { label: "Kategoria", sort: (p) => catPath(p.categoryId) }, { label: "Sprzedawca", sort: (p) => p.vendor || "" },
+    { label: "Status", sort: (p) => partStatusText(p, repairs) }, { label: "Naprawa", sort: (p) => (p.repairId && repairs[p.repairId] ? repairs[p.repairId].date : null), date: true },
+    { label: "Kwota", sort: (p) => p.price, num: true },
+  ];
+  const statusOk = (p) => !ui.status || (ui.status === "unassigned" ? p.status === "installed" && !(p.repairId && repairs[p.repairId]) : p.status === ui.status);
+  const list = searchFilter("parts", all.filter(statusOk), (p) => `${p.name} ${p.partNumber} ${p.vendor} ${p.notes} ${catPath(p.categoryId)} ${fmtDate(p.date)} ${plain(p.price)} ${p.repairId && repairs[p.repairId] ? repairLabel(repairs[p.repairId]) : ""}`);
+  for (const id of [...ui.selected]) if (!list.some((p) => p.id === id)) ui.selected.delete(id);
+  const selected = list.filter((p) => ui.selected.has(p.id));
+  const sorted = sortRows("parts", list, cols);
+  const repairOptions = () => Object.values(repairs).sort((a, b) => b.date - a.date).map((r) => h("option", { value: r.id }, repairLabel(r)));
+  const unassigned = all.filter((p) => p.status === "installed" && !(p.repairId && repairs[p.repairId])).length;
+
   return [
     h("h1", {}, "Części"),
     h("div", { class: "toolbar" },
-      h("span", { class: "muted" }, `Na stanie: ${parts.filter((p) => p.status === "stock").length} · razem ${money(parts.filter((p) => p.status !== "returned").reduce((s, p) => s + (p.price || 0), 0))}`),
+      searchBox("parts", "Szukaj: nazwa, nr kat., sprzedawca, naprawa…"),
+      h("select", { onchange: (e) => { ui.status = e.target.value; render(); } },
+        [["", "Wszystkie"], ["stock", "Na stanie"], ["installed", "Zamontowane"], ["unassigned", `Zamontowane bez naprawy (${unassigned})`], ["returned", "Zwrócone"]]
+          .map(([v, l]) => h("option", { value: v, selected: ui.status === v }, l))),
       h("span", { class: "spacer" }),
+      h("span", { class: "muted" }, `${list.length} pozycji · ${money(list.filter((p) => p.status !== "returned").reduce((s, p) => s + (p.price || 0), 0))}`),
       h("button", { class: "btn primary", onclick: () => partModal({ vehicleId: V().id, date: todayMs(), quantity: 1, categoryId: "eksploatacja", status: "stock" }) }, "+ Zakup części")),
-    parts.length ? h("div", { class: "table-wrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Data zakupu", "Nazwa", "Nr kat.", "Kategoria", "Sprzedawca", "Status"].map((t) => h("th", {}, t)), h("th", { class: "num" }, "Kwota"))),
-      h("tbody", {}, parts.map(row)))) : h("div", { class: "empty" }, "Brak zakupów części."),
+    selected.length ? h("div", { class: "toolbar panel", style: "padding:10px" },
+      h("b", {}, `Zaznaczone: ${selected.length} · ${money(selected.reduce((s, p) => s + (p.price || 0), 0))}`),
+      h("select", { onchange: (e) => { if (e.target.value) { assignParts(selected, e.target.value).then(() => toast(`Przypisano ${selected.length} części do naprawy.`)); ui.selected.clear(); } } },
+        h("option", { value: "" }, "Przypisz do naprawy…"), repairOptions()),
+      h("button", { class: "btn", onclick: () => { assignParts(selected, null, "installed"); ui.selected.clear(); } }, "Odepnij od naprawy"),
+      h("button", { class: "link", onclick: () => { ui.selected.clear(); render(); } }, "Odznacz"),
+    ) : null,
+    list.length ? h("div", { class: "table-wrap" }, h("table", {},
+      sortHead("parts", cols, h("th", {}, h("input", { type: "checkbox", checked: list.length > 0 && selected.length === list.length,
+        onchange: (e) => { if (e.target.checked) list.forEach((x) => ui.selected.add(x.id)); else ui.selected.clear(); render(); } }))),
+      h("tbody", {}, sorted.map((p) => h("tr", { class: "clickable" + (ui.selected.has(p.id) ? " selected" : ""), onclick: () => partModal(p) },
+        h("td", { onclick: (ev) => ev.stopPropagation() }, h("input", { type: "checkbox", checked: ui.selected.has(p.id), onchange: (ev) => { ev.target.checked ? ui.selected.add(p.id) : ui.selected.delete(p.id); render(); } })),
+        h("td", {}, fmtDate(p.date)), h("td", {}, p.name), h("td", {}, p.partNumber || ""), h("td", {}, catPath(p.categoryId)), h("td", {}, p.vendor || ""),
+        h("td", {}, h("span", { class: "chip" + (p.status === "stock" ? " accent" : "") }, partStatusText(p, repairs))),
+        h("td", {}, p.repairId && repairs[p.repairId] ? h("button", { class: "link", onclick: (ev) => { ev.stopPropagation(); state.view = "repairs"; state.ui.repairs = { id: p.repairId, draft: null }; render(); } }, repairLabel(repairs[p.repairId])) : h("span", { class: "muted" }, "—")),
+        h("td", { class: "num" }, money(p.price)),
+      ))))) : h("div", { class: "empty" }, "Brak części."),
   ];
 }
 
 function partModal(p) {
+  const repairs = forVehicle("repairs").sort((a, b) => b.date - a.date);
   const date = h("input", { type: "date", value: isoDate(p.date) });
   const name = h("input", { value: p.name || "" });
   const nr = h("input", { value: p.partNumber || "" });
@@ -687,23 +778,25 @@ function partModal(p) {
   const price = h("input", { value: p.id ? plain(p.price) : "" });
   const vendor = h("input", { value: p.vendor || "" });
   const cat = h("select", {}, categoryOptions(p.categoryId));
-  const installed = p.status === "installed";
-  const returned = h("input", { type: "checkbox", checked: p.status === "returned", disabled: installed });
-  modal(p.id ? "Część" : "Zakup części", h("div", { class: "form" },
+  const status = h("select", {}, [["stock", "Na stanie"], ["installed", "Zamontowana"], ["returned", "Zwrócona"]].map(([v, l]) => h("option", { value: v, selected: (p.status || "stock") === v }, l)));
+  const repairSel = h("select", {}, h("option", { value: "" }, "— bez naprawy —"), repairs.map((r) => h("option", { value: r.id, selected: r.id === p.repairId }, repairLabel(r))));
+  modal(p.id ? "Część" : "Zakup części", h("div", {}, h("div", { class: "form" },
     field("Data zakupu", date), field("Nazwa", name), field("Nr katalogowy", nr), field("Ilość", qty), field("Kwota razem (zł)", price),
-    field("Sprzedawca", vendor), field("Kategoria", cat),
-    field("Zwrócona", installed ? h("span", { class: "muted" }, "zamontowana – odepnij ją w naprawie") : returned),
+    field("Sprzedawca", vendor), field("Kategoria", cat), field("Status", status), field("Zamontowana w", repairSel)),
+    h("p", { class: "muted" }, "Wybór naprawy dopisuje część do jej pozycji jako „Moja część” (bez zwiększania kosztu naprawy)."),
   ), (close) => [
-    p.id && !installed ? h("button", { class: "btn danger left", onclick: () => { close(); confirmDialog("Usunąć zakup?", "Tej operacji nie można cofnąć.", () => deleteDoc(userDoc("parts", p.id)).catch(log("delPart"))); } }, "Usuń") : null,
+    p.id ? h("button", { class: "btn danger left", onclick: () => { close(); confirmDialog("Usunąć zakup?", "Jeśli część jest w naprawie, zostanie z niej usunięta.", () => {
+      if (p.repairId) assignParts([p], null); deleteDoc(userDoc("parts", p.id)).catch(log("delPart")); }); } }, "Usuń") : null,
     h("button", { class: "btn", onclick: close }, "Anuluj"),
-    h("button", { class: "btn primary", onclick: () => {
+    h("button", { class: "btn primary", onclick: async () => {
       const pr = parseNum(price.value); const q = parseNum(qty.value);
       if (pr === null || q === null || !name.value.trim()) { toast("Podaj nazwę, ilość i kwotę."); return; }
-      setDoc(userDoc("parts", p.id || newId()), {
-        vehicleId: p.vehicleId, date: parseIso(date.value), name: name.value.trim(), partNumber: nr.value.trim(), quantity: q, price: pr,
-        vendor: vendor.value.trim(), categoryId: cat.value, status: installed ? "installed" : returned.checked ? "returned" : "stock",
-        repairId: p.repairId || null, notes: p.notes || "",
-      }).catch(log("part"));
+      const id = p.id || newId();
+      const saved = { ...p, id, vehicleId: p.vehicleId, date: parseIso(date.value), name: name.value.trim(), partNumber: nr.value.trim(), quantity: q, price: pr,
+        vendor: vendor.value.trim(), categoryId: cat.value, status: repairSel.value ? "installed" : status.value, repairId: p.repairId || null, notes: p.notes || "" };
+      const { id: _omit, ...data } = saved;
+      await setDoc(userDoc("parts", id), data).catch(log("part"));
+      if ((repairSel.value || null) !== (p.repairId || null)) await assignParts([saved], repairSel.value || null, status.value === "stock" ? "stock" : status.value);
       close();
     } }, "Zapisz"),
   ]);
@@ -718,23 +811,31 @@ function viewFuel() {
   const cons = consumption(fuels);
   const ui = (state.ui.fuel ||= { year: "" });
   const years = [...new Set(fuels.map((f) => monthKey(f.date).slice(0, 4)))].sort().reverse();
-  const list = fuels.filter((f) => !ui.year || monthKey(f.date).startsWith(ui.year));
+  const cover = (f) => (f.refundStatus === "none" || !f.refundStatus ? "prywatnie" : "pracodawca · " + REFUND_LABEL[f.refundStatus]);
+  const cols = [
+    { label: "Data", sort: (f) => f.date, date: true }, { label: "Przebieg", sort: (f) => f.odometer, num: true }, { label: "Litry", sort: (f) => f.liters, num: true },
+    { label: "Cena/l", sort: (f) => f.pricePerLiter, num: true }, { label: "Kwota", sort: (f) => f.total, num: true }, { label: "l/100 km", sort: (f) => cons.per[f.id] ?? null, num: true },
+    { label: "Do pełna", sort: (f) => (f.fullTank === false ? "nie" : "tak") }, { label: "Koszt pokrywa / zwrot", sort: cover }, { label: "Stacja", sort: (f) => f.station || "" },
+  ];
+  const list = searchFilter("fuel", fuels.filter((f) => !ui.year || monthKey(f.date).startsWith(ui.year)),
+    (f) => `${fmtDate(f.date)} ${f.station} ${f.notes} ${cover(f)} ${plain(f.total)} ${plain(f.liters)}`);
+  const sortedFuel = sortRows("fuel", list, cols);
   return [
     h("h1", {}, "Tankowania"),
     h("div", { class: "toolbar" },
       h("select", { onchange: (e) => { ui.year = e.target.value; render(); } }, h("option", { value: "" }, "Wszystkie lata"), years.map((y) => h("option", { value: y, selected: y === ui.year }, y))),
+      searchBox("fuel", "Szukaj: data, stacja, kwota, status…"),
       h("span", { class: "muted" }, `${list.length} tankowań · ${num(list.reduce((s, f) => s + (f.liters || 0), 0))} l · ${money(list.reduce((s, f) => s + (f.total || 0), 0))}`),
       cons.avg ? h("span", { class: "muted" }, ` · średnio ${num(cons.avg)} l/100 km`) : null,
       h("span", { class: "spacer" }),
       h("button", { class: "btn primary", onclick: () => fuelModal({ vehicleId: V().id, date: todayMs(), fullTank: true, refundStatus: "pending", payer: "me" }) }, "+ Tankowanie"),
     ),
     list.length ? h("div", { class: "table-wrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, h("th", {}, "Data"), h("th", { class: "num" }, "Przebieg"), h("th", { class: "num" }, "Litry"), h("th", { class: "num" }, "Cena/l"),
-        h("th", { class: "num" }, "Kwota"), h("th", { class: "num" }, "l/100 km"), h("th", {}, "Do pełna"), h("th", {}, "Koszt pokrywa / zwrot"), h("th", {}, "Stacja"))),
-      h("tbody", {}, list.map((f) => h("tr", { class: "clickable", onclick: () => fuelModal(f) },
+      sortHead("fuel", cols),
+      h("tbody", {}, sortedFuel.map((f) => h("tr", { class: "clickable", onclick: () => fuelModal(f) },
         h("td", {}, fmtDate(f.date)), h("td", { class: "num" }, num(f.odometer, 0)), h("td", { class: "num" }, num(f.liters)), h("td", { class: "num" }, num(f.pricePerLiter, 2)),
-        h("td", { class: "num" }, money(f.total)), h("td", { class: "num" }, cons.per[f.id] ? num(cons.per[f.id]) : ""), h("td", {}, f.fullTank === false ? "nie" : "tak"),
-        h("td", {}, h("span", { class: "chip" + (f.refundStatus === "pending" ? " accent" : "") }, f.refundStatus === "none" || !f.refundStatus ? "prywatnie" : "pracodawca · " + REFUND_LABEL[f.refundStatus])),
+        h("td", { class: "num" }, money(f.total)), h("td", { class: "num" + (cons.per[f.id] && cons.avg && cons.per[f.id] <= cons.avg ? " ok" : ""), style: "font-weight:600" }, cons.per[f.id] ? num(cons.per[f.id]) : ""), h("td", {}, f.fullTank === false ? "nie" : "tak"),
+        h("td", {}, h("span", { class: "chip" + (f.refundStatus === "pending" ? " accent" : "") }, cover(f))),
         h("td", {}, f.station || ""),
       ))))) : h("div", { class: "empty" }, "Brak tankowań."),
   ];
@@ -789,6 +890,11 @@ function viewRefunds() {
   const chosen = pending.filter((f) => ui.selected.has(f.id));
   const date = h("input", { type: "date", value: isoDate(todayMs()) });
   const note = h("input", { placeholder: "Notatka, np. wyjazd" });
+  const setCols = [
+    { label: "Oddane", sort: (x) => x.submittedDate, date: true }, { label: "Faktur", sort: (x) => (x.fuelIds || []).length, num: true },
+    { label: "Notatka", sort: (x) => x.note || "" }, { label: "Kwota", sort: (x) => x.total, num: true },
+    { label: "Zwrot", sort: (x) => (x.refunded ? x.refundDate : null), date: true }, { label: "" },
+  ];
   const refundedSum = settlements.filter((s) => s.refunded).reduce((s, x) => s + (x.refundAmount ?? x.total), 0);
 
   return [
@@ -815,8 +921,8 @@ function viewRefunds() {
     ) : null,
     h("div", { class: "panel" }, h("h2", {}, "Rozliczenia"),
       settlements.length ? h("table", {},
-        h("thead", {}, h("tr", {}, h("th", {}, "Oddane"), h("th", {}, "Faktur"), h("th", {}, "Notatka"), h("th", { class: "num" }, "Kwota"), h("th", {}, "Zwrot"), h("th", {}))),
-        h("tbody", {}, settlements.map((s) => h("tr", {},
+        sortHead("settlements", setCols),
+        h("tbody", {}, sortRows("settlements", settlements, setCols).map((s) => h("tr", {},
           h("td", {}, fmtDate(s.submittedDate)), h("td", {}, (s.fuelIds || []).length), h("td", {}, s.note || ""), h("td", { class: "num" }, money(s.total)),
           h("td", {}, s.refunded ? h("span", { class: "ok" }, `${fmtDate(s.refundDate)} · ${money(s.refundAmount ?? s.total)}`) : h("span", { class: "chip accent" }, "czeka")),
           h("td", {}, s.refunded ? null : h("button", { class: "btn", onclick: () => refundModal(s) }, "Zwrot otrzymany")),
@@ -864,8 +970,8 @@ function viewAllowance() {
       ),
     ),
     h("div", { class: "table-wrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, h("th", {}, "Miesiąc"), h("th", {}, "Stan"), h("th", { class: "num" }, "Kwota"), h("th", {}, "Notatka"), h("th", {}))),
-      h("tbody", {}, months.map((m) => {
+      sortHead("allowance", [{ label: "Miesiąc", sort: (m) => m, date: true }, { label: "Stan" }, { label: "Kwota", num: true }, { label: "Notatka" }, { label: "" }]),
+      h("tbody", {}, sortRows("allowance", months, [{ sort: (m) => m }]).map((m) => {
         const a = by[m]; const plan = planFor(m);
         const stan = a?.notApplicable ? h("span", { class: "muted" }, "nie przysługuje") : a?.received ? h("span", { class: "ok" }, "pobrany " + fmtDate(a.receivedDate)) : plan ? h("span", { class: "chip accent" }, "do pobrania") : h("span", { class: "muted" }, "poza planem");
         return h("tr", {},
@@ -944,6 +1050,7 @@ function viewStats() {
   const groupNames = Object.keys(groups).sort((a, b) => groups[b] - groups[a]);
   const months = ui.year ? Array.from({ length: 12 }, (_, i) => `${ui.year}-${String(i + 1).padStart(2, "0")}`) : [...new Set(costs.map((c) => monthKey(c.date)))].sort();
 
+  const catCols = [{ label: "Kategoria", sort: (g) => g }, { label: "Kwota", sort: (g) => groups[g], num: true }, { label: "Udział", sort: (g) => groups[g], num: true }];
   const c1 = h("canvas"), c2 = h("canvas"), c3 = h("canvas");
   setTimeout(() => {
     charts.push(new Chart(c1, {
@@ -991,8 +1098,9 @@ function viewStats() {
       h("div", { class: "panel" }, h("h2", {}, "Podział kosztów"), h("div", { class: "chart-box" }, c2)),
       h("div", { class: "panel" }, h("h2", {}, "Spalanie i cena paliwa"), h("div", { class: "chart-box" }, c3)),
     ),
-    h("div", { class: "panel" }, h("h2", {}, "Według kategorii"), h("table", {}, h("tbody", {},
-      groupNames.map((g) => h("tr", {}, h("td", {}, g), h("td", { class: "num" }, money(groups[g])), h("td", { class: "num muted" }, gross ? num(groups[g] * 100 / gross, 1) + " %" : ""))),
+    h("div", { class: "panel" }, h("h2", {}, "Według kategorii"), h("table", {},
+      sortHead("statcats", catCols, null, 1, -1),
+      h("tbody", {}, sortRows("statcats", groupNames, catCols, 1, -1).map((g) => h("tr", {}, h("td", {}, g), h("td", { class: "num" }, money(groups[g])), h("td", { class: "num muted" }, gross ? num(groups[g] * 100 / gross, 1) + " %" : ""))),
     ))),
   ];
 }
@@ -1058,6 +1166,12 @@ function viewReminders() {
   const active = reminderList();
   const inactive = all.filter((r) => r.active === false);
   const cls = { overdue: "bad", soon: "accent", ok: "muted", unknown: "muted" };
+  const ord = { overdue: 0, soon: 1, ok: 2, unknown: 3 };
+  const remCols = [
+    { label: "Czynność", sort: (x) => x.r.title }, { label: "Stan", sort: (x) => ord[x.info.state] * 1e13 + (x.info.est ?? 9e12) },
+    { label: "Termin", sort: (x) => x.info.nextDate ?? x.info.est ?? null, date: true }, { label: "Przy przebiegu", sort: (x) => x.info.nextOdo ?? null, num: true },
+    { label: "Interwał" }, { label: "" },
+  ];
   const row = ({ r, info }) => h("tr", { class: "clickable", onclick: () => reminderModal(r) },
     h("td", {}, h("b", {}, r.title), r.note ? h("div", { class: "muted" }, r.note) : null),
     h("td", { class: cls[info.state] }, info.text),
@@ -1071,12 +1185,13 @@ function viewReminders() {
   return [
     h("h1", {}, "Przypomnienia serwisowe"),
     h("div", { class: "toolbar" },
+      searchBox("reminders", "Szukaj przypomnienia…"),
       h("span", { class: "muted" }, `Bieżący przebieg: ${odo ? num(odo, 0) + " km" : "brak danych"}`),
       h("span", { class: "spacer" }),
       h("button", { class: "btn primary", onclick: () => reminderModal({ vehicleId: V().id, warnDays: 14, warnKm: 500, active: true }) }, "+ Przypomnienie")),
     active.length ? h("div", { class: "table-wrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Czynność", "Stan", "Termin", "Przy przebiegu", "Interwał", ""].map((t) => h("th", {}, t)))),
-      h("tbody", {}, active.map(row)))) : h("div", { class: "empty" }, "Brak aktywnych przypomnień."),
+      sortHead("reminders", remCols, null, 1, 1),
+      h("tbody", {}, sortRows("reminders", searchFilter("reminders", active, (x) => `${x.r.title} ${x.r.note} ${x.info.text}`), remCols, 1, 1).map(row)))) : h("div", { class: "empty" }, "Brak aktywnych przypomnień."),
     inactive.length ? h("div", { class: "panel", style: "margin-top:16px" }, h("h2", {}, "Wyłączone"),
       inactive.map((r) => h("div", { class: "list-item", onclick: () => reminderModal(r) }, r.title))) : null,
   ];
