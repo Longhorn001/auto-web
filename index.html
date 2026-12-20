@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AUTO</title>
+  <title>AUTO – skarbonka bez dna</title>
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="style.css">
@@ -12,15 +13,19 @@
 <body>
   <div id="login" class="login hidden">
     <div class="login-box">
+      <img class="login-icon" src="icon.svg" alt="">
       <div class="logo">AUTO</div>
-      <p>Koszty auta pod kontrolą</p>
+      <p class="tagline">skarbonka bez dna</p>
       <button id="loginBtn" class="btn primary">Zaloguj przez Google</button>
       <p id="loginError" class="error"></p>
     </div>
   </div>
   <div id="app" class="app hidden">
     <aside class="sidebar">
-      <div class="logo">AUTO</div>
+      <div class="brand">
+        <img src="icon.svg" alt="">
+        <div><div class="logo">AUTO</div><div class="tagline">skarbonka bez dna</div></div>
+      </div>
       <select id="vehicleSelect" class="vehicle"></select>
       <nav id="nav"></nav>
       <div class="sidebar-foot">

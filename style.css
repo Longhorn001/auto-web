@@ -14,7 +14,12 @@ body { margin: 0; font-family: "Rubik", "Segoe UI", system-ui, sans-serif; backg
 .sidebar .logo { color: #fff; }
 .app { display: grid; grid-template-columns: 220px 1fr; height: 100vh; }
 .sidebar { background: var(--graphite); color: #fff; padding: 18px 12px; display: flex; flex-direction: column; gap: 14px; }
-.sidebar .logo { padding: 0 8px; }
+.sidebar .logo { padding: 0; line-height: 1; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 0 4px; }
+.brand img { width: 44px; height: 44px; }
+.tagline { font-size: 13px; color: var(--muted, #6b6b6b); margin: 4px 0 0; }
+.sidebar .tagline { color: #F19A94; font-size: 12px; }
+.login-icon { width: 120px; height: 120px; display: block; margin: 0 auto 12px; }
 .vehicle { margin: 0 4px; border-radius: 14px; padding: 10px 12px; font-weight: 600; }
 .sidebar .link { color: #fff; }
 nav a { display: flex; justify-content: space-between; padding: 9px 12px; border-radius: 18px; color: #d0d0d0; text-decoration: none; cursor: pointer; }

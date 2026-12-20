@@ -36,6 +36,8 @@ onAuthStateChanged(auth, (user) => {
   COLS.forEach((name) => {
     unsub.push(onSnapshot(userCol(name), (snap) => {
       state.data[name] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      if (name === "repairs") state.data.repairs.forEach((r) => { r.kind = kindOf(r); });
+      if (name === "parts" || name === "repairs") syncOwnParts();
       scheduleRender();
     }, (err) => console.warn(name, err)));
   });
@@ -114,9 +116,9 @@ function catPath(id) {
   const p = c.parentId ? m[c.parentId] : null; return p ? `${p.name} › ${c.name}` : c.name;
 }
 const topCat = (id) => { const m = catById(); const c = m[id]; if (!c) return "Inne"; return c.parentId ? (m[c.parentId]?.name || c.name) : c.name; };
-function categoryOptions(selected) {
+function categoryOptions(selected, groups = null) {
   const cats = state.data.categories.filter((c) => c.active !== false || c.id === selected);
-  const parents = cats.filter((c) => !c.parentId).sort((a, b) => (a.order || 0) - (b.order || 0));
+  const parents = cats.filter((c) => !c.parentId && (!groups || groups.includes(c.id))).sort((a, b) => (a.order || 0) - (b.order || 0));
   const opts = [];
   for (const p of parents) {
     opts.push(h("option", { value: p.id, selected: p.id === selected }, p.name));
@@ -126,7 +128,27 @@ function categoryOptions(selected) {
   return opts;
 }
 
-const repairTotal = (r) => (r.items || []).reduce((s, i) => s + (i.type === "own" ? 0 : (i.quantity || 0) * (i.unitPrice || 0)), 0);
+const repairTotal = (r) => (r.items || []).reduce((s, i) => s + (Number(i.quantity) || 0) * (Number(i.unitPrice) || 0), 0);
+/** Rozbicie naprawy: robocizna, części (warsztatowe + własne), materiały. */
+const repairSplit = (r) => {
+  const by = (...t) => (r.items || []).filter((i) => t.includes(i.type)).reduce((s, i) => s + (Number(i.quantity) || 0) * (Number(i.unitPrice) || 0), 0);
+  return { labor: by("labor"), parts: by("part", "own"), material: by("material"), other: 0 };
+};
+/** Rodzaje prac przy aucie – jak w życiu. */
+const KIND_LABEL = { service: "Eksploatacja / serwis", repair: "Naprawa", upgrade: "Ulepszenie", tires: "Opony" };
+const KIND_SHORT = { service: "Eksploatacja", repair: "Naprawy", upgrade: "Ulepszenia", tires: "Opony" };
+const KIND_HINT = {
+  service: "Wszystko działa i ma tak zostać: olej, filtry, klocki, tarcze, świece, przegląd.",
+  repair: "Coś nie działa albo działa nieprawidłowo.",
+  upgrade: "Lepiej niż fabrycznie, bez związku z awarią: np. oświetlenie, podgrzewane fotele.",
+  tires: "Zakup opon, wymiana sezonowa, wyważanie, przechowanie.",
+};
+const KIND_GROUPS = { service: ["eksploatacja", "serwis-okresowy"], repair: ["naprawy"], upgrade: ["akcesoria-i-doposazenie"], tires: ["opony"] };
+const kindOfGroup = (g) => Object.keys(KIND_GROUPS).find((k) => KIND_GROUPS[k].includes(g)) || null;
+/** Rodzaj pracy: wybrany wprost albo wynikający z kategorii (starsze wpisy miały tylko kategorię). */
+const kindOf = (r) => (r.kind && r.kind !== "repair" ? r.kind : kindOfGroup((r.categoryId || "").split("--")[0]) || "repair");
+/** Pozycja „Moja część” z ceną zakupu. */
+const ownItem = (p) => { const q = Number(p.quantity) || 1; return { type: "own", name: p.name, partNumber: p.partNumber || "", quantity: q, unitPrice: (Number(p.price) || 0) / q, partId: p.id }; };
 const ITEM_LABEL = { labor: "Robocizna", part: "Część", material: "Materiał", own: "Moja część" };
 const REFUND_LABEL = { none: "koszt prywatny", pending: "do rozliczenia", submitted: "faktura oddana", refunded: "zwrot otrzymany" };
 
@@ -167,7 +189,7 @@ function overdueMonths() {
 // =====================================================================
 
 const VIEWS = [
-  ["dashboard", "Pulpit"], ["expenses", "Wydatki"], ["repairs", "Naprawy"], ["parts", "Części"],
+  ["dashboard", "Pulpit"], ["expenses", "Wydatki"], ["repairs", "Prace przy aucie"], ["parts", "Części"],
   ["fuel", "Tankowania"], ["refunds", "Zwroty"], ["allowance", "Ryczałt"], ["reminders", "Przypomnienia"], ["stats", "Statystyki"],
 ];
 
@@ -278,31 +300,63 @@ const confirmDialog = (title, text, onOk) => modal(title, h("p", {}, text), (clo
 // Koszty – wspólne zestawienie wszystkich wydatków pojazdu
 // =====================================================================
 
-/** Rodzaj kosztu wg kategorii głównej: paliwo, eksploatacja bieżąca, naprawy, ulepszenia, zakup. */
-const CLASS_LABEL = { fuel: "Paliwo", running: "Eksploatacja bieżąca", repairs: "Naprawy", upgrades: "Ulepszenia i doposażenie", purchase: "Zakup / sprzedaż auta" };
-const CLASS_COLOR = { fuel: "#e8453c", running: "#3d3d3d", repairs: "#f19a94", upgrades: "#9a9a9a", purchase: "#cfcfcf" };
-function costClass(categoryId, fallback = "running") {
+/** Rodzaj kosztu – jak w życiu. Koszt utrzymania to wszystko poza ulepszeniami, zakupem i finansowaniem. */
+const CLASS_LABEL = { fuel: "Paliwo", service: "Eksploatacja i serwis", repairs: "Naprawy", tires: "Opony", insurance: "Ubezpieczenie",
+  fees: "Opłaty i drogi", care: "Myjnia i kosmetyka", other: "Inne", upgrades: "Ulepszenia", purchase: "Zakup i finansowanie" };
+const CLASS_COLOR = { fuel: "#e8453c", service: "#3d3d3d", repairs: "#f19a94", tires: "#6b6b6b", insurance: "#b02a22",
+  fees: "#f5c6c2", care: "#9fd3b0", other: "#d9d9d9", upgrades: "#9a9a9a", purchase: "#cfcfcf" };
+const UPKEEP = ["fuel", "service", "repairs", "tires", "insurance", "fees", "care", "other"];
+const GROUP_CLASS = { "paliwo": "fuel", "eksploatacja": "service", "serwis-okresowy": "service", "naprawy": "repairs", "opony": "tires",
+  "ubezpieczenie": "insurance", "oplaty": "fees", "drogi": "fees", "myjnia-i-kosmetyka": "care",
+  "akcesoria-i-doposazenie": "upgrades", "zakup-i-sprzedaz-pojazdu": "purchase", "finansowanie": "purchase" };
+function costClass(categoryId, fallback = "other") {
   const m = catById(); const c = m[categoryId];
-  const top = c ? (c.parentId || c.id) : null;
-  if (!top) return fallback;
-  if (top === "paliwo") return "fuel";
-  if (top === "naprawy") return "repairs";
-  if (top === "akcesoria-i-doposazenie") return "upgrades";
-  if (top === "zakup-i-sprzedaz-pojazdu") return "purchase";
-  return "running";
+  const top = c ? (c.parentId || c.id) : (categoryId || "").split("--")[0];
+  return GROUP_CLASS[top] || fallback;
 }
+const KIND_CLASS = { service: "service", repair: "repairs", upgrade: "upgrades", tires: "tires" };
 
 /** Lista pozycji kosztowych: paliwo, wydatki, naprawy, części (bez zwróconych). */
 function costEntries() {
   const out = [];
   forVehicle("fuel").forEach((f) => out.push({ date: f.date, amount: f.total || 0, group: "Paliwo", cls: "fuel", kind: "fuel" }));
-  forVehicle("expenses").forEach((e) => out.push({ date: e.date, amount: e.amount || 0, group: topCat(e.categoryId), cls: costClass(e.categoryId), kind: "expense" }));
-  forVehicle("repairs").forEach((r) => out.push({ date: r.date, amount: repairTotal(r), group: topCat(r.categoryId) || "Naprawy", cls: costClass(r.categoryId, "repairs"), kind: "repair" }));
-  forVehicle("parts").filter((p) => p.status !== "returned").forEach((p) => out.push({ date: p.date, amount: p.price || 0, group: topCat(p.categoryId), cls: costClass(p.categoryId), kind: "part" }));
+  forVehicle("expenses").forEach((e) => out.push({ date: e.date, amount: e.amount || 0, group: topCat(e.categoryId), cls: costClass(e.categoryId), kind: "expense", split: { labor: 0, parts: 0, material: 0, other: e.amount || 0 } }));
+  const repairs = forVehicle("repairs");
+  const repairIds = new Set(repairs.map((r) => r.id));
+  repairs.forEach((r) => out.push({ date: r.date, amount: repairTotal(r), group: CLASS_LABEL[KIND_CLASS[kindOf(r)]],
+    cls: KIND_CLASS[kindOf(r)], kind: "repair", split: repairSplit(r) }));
+  // Część zamontowana w naprawie liczy się w tej naprawie, nie w dniu zakupu.
+  forVehicle("parts").filter((p) => p.status !== "returned" && !(p.repairId && repairIds.has(p.repairId)))
+    .forEach((p) => out.push({ date: p.date, amount: p.price || 0, group: topCat(p.categoryId), cls: costClass(p.categoryId), kind: "part", split: { labor: 0, parts: p.price || 0, material: 0, other: 0 } }));
   return out;
 }
 
 /** Kluczowe dane za okres [from, to) w ms (null = cały okres). */
+const splitText = (s) => [["robocizna", s.labor], ["części", s.parts], ["materiały", s.material], ["inne wydatki", s.other]]
+  .filter(([, v]) => v > 0.004).map(([l, v]) => `${l} ${money(v)}`).join(" · ");
+
+/** Naprawa to kontener: ilość i cena własnej części zawsze jak w jej zakupie (też dla starszych wpisów z ceną 0). */
+let syncTimer = null;
+function syncOwnParts() {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => {
+    const parts = Object.fromEntries(state.data.parts.map((p) => [p.id, p]));
+    const b = writeBatch(db); let n = 0;
+    state.data.repairs.forEach((r) => {
+      let changed = false;
+      const items = (r.items || []).map((i) => {
+        const p = i.type === "own" && i.partId && parts[i.partId];
+        if (!p) return i;
+        const o = ownItem(p);
+        if (Math.abs((i.quantity || 0) - o.quantity) > 1e-6 || Math.abs((i.unitPrice || 0) - o.unitPrice) > 0.004) { changed = true; return { ...i, quantity: o.quantity, unitPrice: o.unitPrice }; }
+        return i;
+      });
+      if (changed) { b.set(userDoc("repairs", r.id), repairData({ ...r, items })); n++; }
+    });
+    if (n) b.commit().catch(log("syncOwnParts"));
+  }, 1500);
+}
+
 function keyStats(from, to) {
   const inP = (ms) => ms != null && (from == null || ms >= from) && (to == null || ms < to);
   const costs = costEntries().filter((c) => inP(c.date));
@@ -315,15 +369,18 @@ function keyStats(from, to) {
   const km = inside.length && start != null ? Math.max(...inside) - start : 0;
   const refunds = forVehicle("settlements").filter((s) => s.refunded && inP(s.refundDate)).reduce((s, x) => s + (x.refundAmount ?? x.total), 0);
   const allowance = state.data.allowances.filter((a) => a.received && inP(parseIso(a.id + "-01"))).reduce((s, a) => s + (a.amount || 0), 0);
-  const fuel = sum("fuel"), running = sum("running"), repairs = sum("repairs"), upgrades = sum("upgrades"), purchase = sum("purchase");
-  const operating = fuel + running + repairs;
+  const split = (cls) => costs.filter((c) => c.cls === cls && c.split).reduce((a, c) => ({ labor: a.labor + c.split.labor, parts: a.parts + c.split.parts, material: a.material + c.split.material, other: a.other + c.split.other }), { labor: 0, parts: 0, material: 0, other: 0 });
+  const by = Object.fromEntries(Object.keys(CLASS_LABEL).map((k) => [k, sum(k)]));
+  const splits = Object.fromEntries(Object.keys(CLASS_LABEL).map((k) => [k, split(k)]));
+  const fuel = by.fuel, repairs = by.repairs, upgrades = by.upgrades, purchase = by.purchase;
+  const operating = UPKEEP.reduce((a, k) => a + by[k], 0);
   const income = refunds + allowance;
   const cons = consumption(fuels);
   return {
-    fuel, running, repairs, upgrades, purchase, operating, refunds, allowance, income, km,
+    by, splits, fuel, repairs, upgrades, purchase, operating, refunds, allowance, income, km,
     liters: fuels.reduce((s, f) => s + (f.liters || 0), 0), consumption: cons.avg,
     fuelPer100: km ? fuel * 100 / km : null, operatingPer100: km ? operating * 100 / km : null,
-    balanceOperating: income - operating, balanceAll: income - operating - upgrades - purchase,
+    balanceOperating: income - operating, balanceAll: income - Object.values(by).reduce((a, v) => a + v, 0),
   };
 }
 
@@ -427,7 +484,7 @@ function viewExpenses() {
     h("select", { onchange: (e) => { if (e.target.value) bulkCategory(selected, e.target.value); } },
       h("option", { value: "" }, "Zmień kategorię na…"), categoryOptions("")),
     h("button", { class: "btn", onclick: () => moveToPartsModal(selected) }, "Przenieś do części"),
-    h("button", { class: "btn", onclick: () => moveToRepairModal(selected) }, "Przenieś do naprawy"),
+    h("button", { class: "btn", onclick: () => moveToRepairModal(selected) }, "Przenieś do prac"),
     h("button", { class: "btn danger", onclick: () => confirmDialog("Usunąć wydatki?", `Usunąć ${selected.length} pozycji? Tej operacji nie można cofnąć.`, () => bulkDelete(selected)) }, "Usuń"),
     h("button", { class: "link", onclick: () => { ui.selected.clear(); render(); } }, "Odznacz"),
   ) : null;
@@ -525,15 +582,15 @@ function guessType(text) {
 
 function moveToRepairModal(list) {
   const repairs = forVehicle("repairs").sort((a, b) => b.date - a.date);
-  const target = h("select", {}, h("option", { value: "" }, "Nowa naprawa"),
-    repairs.map((r) => h("option", { value: r.id }, `${fmtDate(r.date)} · ${r.description || r.workshop || "naprawa"}`)));
+  const target = h("select", {}, h("option", { value: "" }, "Nowa praca"), repairs.map((r) => h("option", { value: r.id }, repairLabel(r))));
   const first = [...list].sort((a, b) => a.date - b.date)[0];
   const desc = h("input", { value: first.notes || "" });
   const workshop = h("input", { value: first.vendor || "" });
-  const cat = h("select", {}, categoryOptions(first.categoryId && topCat(first.categoryId) === "Naprawy" ? first.categoryId : "naprawy"));
+  const workGroups = Object.values(KIND_GROUPS).flat();
+  const cat = h("select", {}, categoryOptions(workGroups.includes((first.categoryId || "").split("--")[0]) ? first.categoryId : "naprawy", workGroups));
   const rows = list.map((e) => ({ e, type: h("select", {}, Object.entries(ITEM_LABEL).filter(([k]) => k !== "own").map(([k, l]) => h("option", { value: k, selected: k === guessType(e.notes) }, l))) }));
-  modal("Przenieś do naprawy", h("div", {},
-    h("div", { class: "form" }, field("Naprawa", target), field("Opis (nowa)", desc), field("Warsztat (nowa)", workshop), field("Kategoria (nowa)", cat)),
+  modal("Przenieś do prac przy aucie", h("div", {},
+    h("div", { class: "form" }, field("Praca", target), field("Opis (nowa)", desc), field("Warsztat (nowa)", workshop), field("Kategoria (nowa) – wyznacza rodzaj", cat)),
     h("table", { style: "margin-top:12px" }, h("tbody", {}, rows.map((r) => h("tr", {}, h("td", {}, fmtDate(r.e.date)), h("td", {}, r.e.notes || ""), h("td", { class: "num" }, money(r.e.amount)), h("td", {}, r.type))))),
   ), (close) => [
     h("button", { class: "btn", onclick: close }, "Anuluj"),
@@ -548,7 +605,7 @@ function moveToRepairModal(list) {
       const b = writeBatch(db);
       b.set(userDoc("repairs", id), repairData(repair));
       list.forEach((e) => { b.delete(userDoc("expenses", e.id)); markSkip(b, e, "repair"); });
-      b.commit().then(() => toast(`Przeniesiono ${list.length} pozycji do naprawy.`)).catch(log("toRepair"));
+      b.commit().then(() => toast(`Przeniesiono ${list.length} pozycji do prac przy aucie.`)).catch(log("toRepair"));
       state.ui.expenses.selected.clear();
       close();
     } }, "Przenieś"),
@@ -564,7 +621,7 @@ function repairData(r) {
   return {
     vehicleId: r.vehicleId, date: r.date, odometer: r.odometer ?? null, doneBySelf: !!r.doneBySelf, workshop: r.workshop || "",
     categoryId: r.categoryId || "", description: r.description || "", faultCodes: r.faultCodes || "", draft: !!r.draft,
-    items, total: repairTotal({ items }), notes: r.notes || "",
+    items, total: repairTotal({ items }), notes: r.notes || "", kind: kindOf(r), warranty: !!r.warranty && kindOf(r) === "service" && !r.doneBySelf,
   };
 }
 
@@ -589,7 +646,8 @@ function deleteRepair(r) {
 
 function viewRepairs() {
   const ui = (state.ui.repairs ||= { id: null, draft: null });
-  const repairs = forVehicle("repairs").sort((a, b) => (b.draft ? 1 : 0) - (a.draft ? 1 : 0) || b.date - a.date);
+  const allRepairs = forVehicle("repairs");
+  const repairs = allRepairs.filter((r) => !ui.kind || r.kind === ui.kind).sort((a, b) => (b.draft ? 1 : 0) - (a.draft ? 1 : 0) || b.date - a.date);
   if (ui.id && !ui.draft) {
     const r = repairs.find((x) => x.id === ui.id);
     ui.draft = r ? structuredClone(r) : null;
@@ -598,16 +656,24 @@ function viewRepairs() {
   const list = h("div", { class: "panel", style: "padding:0" },
     h("div", { style: "padding:12px" }, h("button", { class: "btn primary", onclick: () => {
       ui.id = null;
-      ui.draft = { vehicleId: V().id, date: todayMs(), categoryId: "naprawy", items: [], draft: false, doneBySelf: false };
+      const kind = ui.kind || "service";
+      ui.draft = { vehicleId: V().id, date: todayMs(), categoryId: KIND_GROUPS[kind][0], items: [], draft: false, doneBySelf: false, kind };
       render();
-    } }, "+ Nowa naprawa")),
+    } }, "+ Nowa praca")),
     repairs.length ? repairs.map((r) => h("div", { class: "list-item" + (ui.draft && ui.draft.id === r.id ? " active" : ""), onclick: () => openRepair(r) },
       h("div", { class: "t" }, r.description || catPath(r.categoryId)),
       h("div", { class: "muted" }, `${fmtDate(r.date)} · ${r.doneBySelf ? "sam" : (r.workshop || "warsztat")} · ${money(repairTotal(r))}`),
+      h("span", { class: "chip" + (r.kind === "repair" ? " accent" : "") }, KIND_LABEL[r.kind].toLowerCase() + (r.warranty ? " · ASO" : "")),
       r.draft ? h("span", { class: "chip warn" }, "do uzupełnienia") : null,
-    )) : h("div", { class: "empty" }, "Brak napraw."),
+    )) : h("div", { class: "empty" }, "Brak prac w tym widoku."),
   );
-  return [h("h1", {}, "Naprawy"), h("div", { class: "split" }, list, ui.draft ? repairEditor(ui) : h("div", { class: "panel empty" }, "Wybierz naprawę z listy albo dodaj nową."))];
+  return [h("h1", {}, "Prace przy aucie"),
+    h("div", { class: "toolbar" }, [["", "Wszystkie"], ...Object.entries(KIND_SHORT)].map(([k, l]) => {
+      const n = k ? allRepairs.filter((r) => r.kind === k).length : allRepairs.length;
+      return h("button", { class: "btn" + ((ui.kind || "") === k ? " primary" : ""), onclick: () => { ui.kind = k; render(); } }, `${l} (${n})`);
+    })),
+    ...(ui.kind ? [h("p", { class: "muted" }, KIND_HINT[ui.kind])] : []),
+    h("div", { class: "split" }, list, ui.draft ? repairEditor(ui) : h("div", { class: "panel empty" }, "Wybierz pracę z listy albo dodaj nową."))];
 }
 
 function repairEditor(ui) {
@@ -616,10 +682,10 @@ function repairEditor(ui) {
   const inp = (key, attrs = {}) => h("input", { value: d[key] ?? "", oninput: (e) => { d[key] = e.target.value; }, ...attrs });
   const totals = h("div", {});
   const refreshTotals = () => {
-    const by = (t) => (d.items || []).filter((i) => i.type === t).reduce((s, i) => s + (Number(i.quantity) || 0) * (Number(i.unitPrice) || 0), 0);
+    const sp = repairSplit(d);
     totals.replaceChildren(
-      h("b", {}, `Koszt naprawy: ${money(repairTotal(d))}`),
-      h("span", { class: "muted" }, `  ·  robocizna ${money(by("labor"))} · części ${money(by("part"))} · materiały ${money(by("material"))}`),
+      h("b", {}, `Koszt: ${money(repairTotal(d))}`),
+      h("span", { class: "muted" }, `  ·  robocizna ${money(sp.labor)} · części ${money(sp.parts)} · materiały ${money(sp.material)}`),
     );
   };
   refreshTotals();
@@ -637,7 +703,7 @@ function repairEditor(ui) {
       h("td", {}, own ? h("span", {}, it.name, h("div", { class: "muted" }, part ? `kupiona ${fmtDate(part.date)} za ${money(part.price)}` : "")) : h("input", { value: it.name || "", oninput: set("name") })),
       h("td", {}, own ? (it.partNumber || "") : h("input", { value: it.partNumber || "", oninput: set("partNumber") })),
       h("td", { class: "num", style: "width:80px" }, h("input", { value: plain(it.quantity, Number(it.quantity) % 1 ? 2 : 0), oninput: set("quantity", true), style: "text-align:right" })),
-      h("td", { class: "num", style: "width:110px" }, own ? "—" : h("input", { value: plain(it.unitPrice), oninput: set("unitPrice", true), style: "text-align:right" })),
+      h("td", { class: "num", style: "width:110px" }, own ? money(it.unitPrice || 0) : h("input", { value: plain(it.unitPrice), oninput: set("unitPrice", true), style: "text-align:right" })),
       h("td", {}, h("button", { class: "link bad", onclick: () => { d.items.splice(idx, 1); render(); } }, "✕")),
     );
   };
@@ -647,12 +713,16 @@ function repairEditor(ui) {
 
   return h("div", { class: "panel" },
     h("div", { class: "form" },
+      field("Rodzaj", h("select", { onchange: (e) => { d.kind = e.target.value;
+        if (!KIND_GROUPS[d.kind].includes((d.categoryId || "").split("--")[0])) d.categoryId = KIND_GROUPS[d.kind][0];
+        render(); } }, Object.entries(KIND_LABEL).map(([v, l]) => h("option", { value: v, selected: (d.kind || "repair") === v }, l)))),
       field("Data", h("input", { type: "date", value: isoDate(d.date), onchange: (e) => { d.date = parseIso(e.target.value); } })),
       field("Przebieg (km)", h("input", { value: d.odometer ?? "", oninput: (e) => { d.odometer = parseNum(e.target.value); } })),
       field("Wykonał", h("select", { onchange: (e) => { d.doneBySelf = e.target.value === "self"; render(); } },
         h("option", { value: "shop", selected: !d.doneBySelf }, "Warsztat"), h("option", { value: "self", selected: d.doneBySelf }, "Sam"))),
       d.doneBySelf ? null : field("Warsztat", inp("workshop")),
-      field("Kategoria", h("select", { onchange: (e) => { d.categoryId = e.target.value; } }, categoryOptions(d.categoryId))),
+      field("Kategoria", h("select", { onchange: (e) => { d.categoryId = e.target.value; } }, categoryOptions(d.categoryId, KIND_GROUPS[d.kind || "repair"]))),
+      d.kind === "service" && !d.doneBySelf ? field("ASO", h("label", {}, h("input", { type: "checkbox", checked: !!d.warranty, onchange: (e) => { d.warranty = e.target.checked; } }), " serwis w ASO (gwarancyjny)")) : null,
       field("Opis", inp("description")),
       field("Kody OBD", inp("faultCodes")),
       field("Notatka", inp("notes")),
@@ -669,11 +739,11 @@ function repairEditor(ui) {
       h("button", { class: "btn", onclick: () => addItem("material") }, "+ Materiał"),
       stock.length ? [ownSelect, h("button", { class: "btn", onclick: () => {
         const p = stock.find((x) => x.id === ownSelect.value); if (!p) return;
-        d.items = d.items || []; d.items.push({ type: "own", name: p.name, partNumber: p.partNumber || "", quantity: p.quantity || 1, unitPrice: 0, partId: p.id }); render();
+        d.items = d.items || []; d.items.push(ownItem(p)); render();
       } }, "+ Moja część")] : null,
     ),
     totals,
-    h("p", { class: "muted" }, "Własne części są liczone w dniu zakupu, więc nie zwiększają kosztu naprawy."),
+    h("p", { class: "muted" }, "Własne części wchodzą do kosztu z ceną zakupu."),
     attachments.length ? [h("h2", {}, "Załączniki"), h("ul", {}, attachments.map((a) => h("li", {}, a.driveLink
       ? h("a", { href: a.driveLink, target: "_blank", rel: "noopener" }, `${a.kind === "report" ? "Raport z warsztatu" : "Załącznik"} (${a.fileName || "plik"})`)
       : h("span", { class: "muted" }, `${a.fileName || "plik"} – tylko na telefonie (jeszcze nie na Dysku)`))))] : null,
@@ -699,7 +769,7 @@ function partStatusText(p, repairs) {
   if (p.repairId && repairs[p.repairId]) { const r = repairs[p.repairId]; return `zamontowana ${fmtDate(r.date)}`; }
   return p.status === "installed" ? "zamontowana" : p.status === "returned" ? "zwrócona" : "na stanie";
 }
-const repairLabel = (r) => `${fmtDate(r.date)} · ${r.description || r.workshop || "naprawa"}`;
+const repairLabel = (r) => `${fmtDate(r.date)} · ${KIND_SHORT[r.kind || "repair"].toLowerCase()} · ${r.description || r.workshop || "bez opisu"}`;
 
 /** Przypina części do naprawy (lub odpina, gdy repairId puste); aktualizuje pozycje napraw i status części. */
 function assignParts(parts, repairId, statusIfNone = null) {
@@ -712,7 +782,7 @@ function assignParts(parts, repairId, statusIfNone = null) {
       touched.add(p.repairId);
     }
     if (repairId && repairs[repairId] && !(repairs[repairId].items || []).some((i) => i.partId === p.id)) {
-      repairs[repairId].items = [...(repairs[repairId].items || []), { type: "own", name: p.name, partNumber: p.partNumber || "", quantity: p.quantity || 1, unitPrice: 0, partId: p.id }];
+      repairs[repairId].items = [...(repairs[repairId].items || []), ownItem(p)];
       touched.add(repairId);
     }
     b.update(userDoc("parts", p.id), repairId ? { status: "installed", repairId } : { status: statusIfNone || p.status || "stock", repairId: deleteField() });
@@ -752,8 +822,8 @@ function viewParts() {
     selected.length ? h("div", { class: "toolbar panel", style: "padding:10px" },
       h("b", {}, `Zaznaczone: ${selected.length} · ${money(selected.reduce((s, p) => s + (p.price || 0), 0))}`),
       h("select", { onchange: (e) => { if (e.target.value) { assignParts(selected, e.target.value).then(() => toast(`Przypisano ${selected.length} części do naprawy.`)); ui.selected.clear(); } } },
-        h("option", { value: "" }, "Przypisz do naprawy…"), repairOptions()),
-      h("button", { class: "btn", onclick: () => { assignParts(selected, null, "installed"); ui.selected.clear(); } }, "Odepnij od naprawy"),
+        h("option", { value: "" }, "Przypisz do pracy…"), repairOptions()),
+      h("button", { class: "btn", onclick: () => { assignParts(selected, null, "installed"); ui.selected.clear(); } }, "Odepnij od pracy"),
       h("button", { class: "link", onclick: () => { ui.selected.clear(); render(); } }, "Odznacz"),
     ) : null,
     list.length ? h("div", { class: "table-wrap" }, h("table", {},
@@ -779,11 +849,11 @@ function partModal(p) {
   const vendor = h("input", { value: p.vendor || "" });
   const cat = h("select", {}, categoryOptions(p.categoryId));
   const status = h("select", {}, [["stock", "Na stanie"], ["installed", "Zamontowana"], ["returned", "Zwrócona"]].map(([v, l]) => h("option", { value: v, selected: (p.status || "stock") === v }, l)));
-  const repairSel = h("select", {}, h("option", { value: "" }, "— bez naprawy —"), repairs.map((r) => h("option", { value: r.id, selected: r.id === p.repairId }, repairLabel(r))));
+  const repairSel = h("select", {}, h("option", { value: "" }, "— nie przypisana —"), repairs.map((r) => h("option", { value: r.id, selected: r.id === p.repairId }, repairLabel(r))));
   modal(p.id ? "Część" : "Zakup części", h("div", {}, h("div", { class: "form" },
     field("Data zakupu", date), field("Nazwa", name), field("Nr katalogowy", nr), field("Ilość", qty), field("Kwota razem (zł)", price),
     field("Sprzedawca", vendor), field("Kategoria", cat), field("Status", status), field("Zamontowana w", repairSel)),
-    h("p", { class: "muted" }, "Wybór naprawy dopisuje część do jej pozycji jako „Moja część” (bez zwiększania kosztu naprawy)."),
+    h("p", { class: "muted" }, "Wybór naprawy lub ulepszenia dopisuje część do jej pozycji jako „Moja część” – jej cena wchodzi do kosztu."),
   ), (close) => [
     p.id ? h("button", { class: "btn danger left", onclick: () => { close(); confirmDialog("Usunąć zakup?", "Jeśli część jest w naprawie, zostanie z niej usunięta.", () => {
       if (p.repairId) assignParts([p], null); deleteDoc(userDoc("parts", p.id)).catch(log("delPart")); }); } }, "Usuń") : null,
@@ -1082,15 +1152,18 @@ function viewStats() {
       h("option", { value: "" }, "Cały okres"), years.map((y) => h("option", { value: y, selected: y === ui.year }, y)))),
     h("h2", {}, "Kluczowe dane"),
     h("div", { class: "cards" },
+      card("Koszt utrzymania", money(ks.operating), "wszystko poza ulepszeniami, zakupem i finansowaniem"),
       card("Paliwo", money(ks.fuel), `${num(ks.liters, 0)} l`),
-      card("Eksploatacja bieżąca", money(ks.running), "serwis, oleje, opony, OC, opłaty"),
-      card("Naprawy", money(ks.repairs), selfRepairs ? `w tym samodzielnych: ${selfRepairs}` : ""),
-      card("Ulepszenia i zakup", money(ks.upgrades + ks.purchase), "poza kosztami eksploatacji"),
+      ...["service", "repairs", "tires", "insurance", "fees", "care", "other"]
+        .filter((k) => k === "service" || k === "repairs" || ks.by[k] > 0.004)
+        .map((k) => card(CLASS_LABEL[k], money(ks.by[k]), [splitText(ks.splits[k]), k === "repairs" && selfRepairs ? `samodzielnych: ${selfRepairs}` : ""].filter(Boolean).join(" · "))),
+      card("Ulepszenia", money(ks.upgrades), splitText(ks.splits.upgrades) || "poza utrzymaniem"),
+      card("Zakup i finansowanie", money(ks.purchase), "poza utrzymaniem"),
       card("Przejechane", ks.km ? num(ks.km, 0) + " km" : "—", ks.consumption ? `średnio ${num(ks.consumption)} l/100 km` : ""),
       card("Paliwo na 100 km", ks.fuelPer100 != null ? money(ks.fuelPer100) : "—", "tylko paliwo"),
-      card("Eksploatacja na 100 km", ks.operatingPer100 != null ? money(ks.operatingPer100) : "—", "paliwo + eksploatacja + naprawy"),
+      card("Utrzymanie na 100 km", ks.operatingPer100 != null ? money(ks.operatingPer100) : "—", "cały koszt utrzymania"),
       card("Przychody z auta", money(ks.income), `zwroty ${money(ks.refunds)} · ryczałt ${money(ks.allowance)}`),
-      card("Bilans eksploatacji", money(ks.balanceOperating), ks.balanceOperating >= 0 ? "auto na siebie zarabia" : "dopłacasz do eksploatacji"),
+      card("Bilans utrzymania", money(ks.balanceOperating), ks.balanceOperating >= 0 ? "auto na siebie zarabia" : "dopłacasz do utrzymania"),
       card("Bilans z ulepszeniami", money(ks.balanceAll), "po odjęciu ulepszeń i zakupu"),
     ),
     h("div", { class: "panel" }, h("h2", {}, "Koszty w miesiącach"), h("div", { class: "chart-box" }, c1)),
