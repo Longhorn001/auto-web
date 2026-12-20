@@ -1544,7 +1544,7 @@ function viewSettings() {
 // =====================================================================
 // Dziennik – wszystko, za co i kiedy zapłaciłem, w jednej osi czasu
 // =====================================================================
-const JOURNAL_FILTERS = [["", "Wszystko"], ["expense", "Wydatki"], ["work", "Prace"], ["part", "Części"], ["fuel", "Paliwo"]];
+const JOURNAL_FILTERS = [["", "Wszystko"], ["expense", "Wydatki"], ["work", "Prace"], ["part", "Części"], ["fuel", "Paliwo"], ["income", "Wpływy"]];
 const PART_STATUS_LABEL = { stock: "na półce", installed: "zamontowana", returned: "zwrócona" };
 
 /** Pozycje dziennika: kwota = ile wtedy wyszło z kieszeni (części z półki liczą się w dniu zakupu). */
@@ -1568,6 +1568,15 @@ function journalEntries() {
   forVehicle("fuel").forEach((f) => out.push({ type: "fuel", typeLabel: "Tankowanie", date: f.date, amount: f.total || 0,
     title: `Tankowanie ${plain(f.liters)} l`, sub: [f.station, `${plain(f.odometer, 0)} km`].filter(Boolean).join(" · "),
     note: REFUND_LABEL[f.refundStatus] || "", open: () => fuelModal(f) }));
+  // Wpływy: ryczałt (pobrany) i zwroty za paliwo (otrzymane).
+  state.data.allowances.filter((a) => a.received && !a.notApplicable).forEach((a) => out.push({ type: "income", income: true, typeLabel: "Ryczałt",
+    date: a.receivedDate || parseIso(a.id + "-01"), amount: a.amount || 0, title: `Ryczałt za ${monthLabel(a.id).toLowerCase()}`, sub: a.note || "", note: "",
+    open: () => { state.view = "allowance"; render(); } }));
+  forVehicle("settlements").filter((x) => x.refunded).forEach((x) => out.push({ type: "income", income: true, typeLabel: "Zwrot za paliwo",
+    date: x.refundDate || x.submittedDate, amount: x.refundAmount ?? x.total ?? 0,
+    title: `Zwrot za paliwo (${fakturWord((x.fuelIds || []).length)})`,
+    sub: x.note || "", note: x.submittedDate ? `faktury oddane ${fmtDate(x.submittedDate)}` : "",
+    open: () => { state.view = "refunds"; render(); } }));
   return out;
 }
 
@@ -1589,7 +1598,9 @@ function viewJournal() {
   const sorted = sortRows("journal", list, cols);
   const byDate = (state.ui.sort.journal || {}).col === 0;
   const monthSums = {};
-  list.forEach((e) => { const m = monthKey(e.date); monthSums[m] = (monthSums[m] || 0) + e.amount; });
+  const monthIn = {};
+  list.forEach((e) => { const m = monthKey(e.date); if (e.income) monthIn[m] = (monthIn[m] || 0) + e.amount; else monthSums[m] = (monthSums[m] || 0) + e.amount; });
+  const signed = (e) => (e.income ? "+" : "") + money(e.amount);
 
   const rows = [];
   let lastMonth = null;
@@ -1597,13 +1608,15 @@ function viewJournal() {
     const m = monthKey(e.date);
     if (byDate && m !== lastMonth) {
       lastMonth = m;
-      rows.push(h("tr", { class: "month-row" }, h("td", { colspan: 3 }, monthLabel(m)), h("td", { class: "num" }, money(monthSums[m]))));
+      rows.push(h("tr", { class: "month-row" }, h("td", { colspan: 3 }, monthLabel(m),
+        monthIn[m] ? h("span", { class: "ok", style: "margin-left:12px;font-weight:600" }, `wpływy +${money(monthIn[m])}`) : null),
+        h("td", { class: "num" }, money(monthSums[m] || 0))));
     }
     rows.push(h("tr", { class: "clickable", onclick: e.open },
       h("td", {}, fmtDate(e.date)),
-      h("td", {}, h("span", { class: "chip" + (e.type === "work" ? " accent" : "") }, e.typeLabel)),
+      h("td", {}, h("span", { class: "chip" + (e.type === "work" ? " accent" : e.income ? " income" : "") }, e.typeLabel)),
       h("td", {}, h("div", {}, e.title), e.sub || e.note ? h("div", { class: "muted small" }, [e.sub, e.note].filter(Boolean).join(" · ")) : null),
-      h("td", { class: "num" }, money(e.amount))));
+      h("td", { class: "num" + (e.income ? " ok" : "") }, signed(e))));
   });
 
   return [h("h1", {}, "Dziennik"), chips,
@@ -1612,10 +1625,16 @@ function viewJournal() {
         h("option", { value: "" }, "Wszystkie lata"), years.map((y) => h("option", { value: y, selected: y === ui.year }, y))),
       searchBox("journal", "Szukaj: opis, sklep, warsztat, kwota…"),
       h("span", { class: "spacer" }),
-      h("span", { class: "muted" }, `${list.length} pozycji · wydano ${money(list.reduce((s, e) => s + e.amount, 0))}`),
+      h("span", { class: "muted" }, `${list.length} pozycji · wydano ${money(list.filter((e) => !e.income).reduce((s, e) => s + e.amount, 0))} · wpływy +${money(list.filter((e) => e.income).reduce((s, e) => s + e.amount, 0))}`),
       h("button", { class: "btn primary", onclick: () => expenseModal({ vehicleId: V().id, date: todayMs(), categoryId: "", amount: null }) }, "+ Wydatek"),
       h("button", { class: "btn", onclick: () => orderModal() }, "+ Zakupy z paragonu / zamówienia")),
     h("p", { class: "muted" }, "Kwoty pokazują, ile i kiedy zapłaciłeś. Części z półki liczą się w dniu zakupu, a praca, w której je zamontowano, pokazuje tylko to, co dopłaciłeś wtedy."),
     list.length ? h("div", { class: "table-wrap" }, h("table", {}, sortHead("journal", cols), h("tbody", {}, rows))) : h("div", { class: "empty" }, "Brak pozycji."),
   ];
+}
+
+/** 1 faktura, 2–4 faktury, 5+ faktur (z wyjątkiem 12–14). */
+function fakturWord(n) {
+  const w = n === 1 ? "faktura" : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14)) ? "faktury" : "faktur";
+  return `${n} ${w}`;
 }
