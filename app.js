@@ -1336,7 +1336,15 @@ function doneModal(r, odo) {
 // =====================================================================
 const AI_KEY = "auto.anthropicKey";
 const AI_MODEL = "claude-sonnet-5-5";
-const aiKey = () => { try { return localStorage.getItem(AI_KEY) || ""; } catch { return ""; } };
+const GEMINI_KEY = "auto.geminiKey";
+const GEMINI_MODEL_KEY = "auto.geminiModel";
+const PROVIDER_KEY = "auto.aiProvider";
+const ls = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); return true; } catch { return false; } };
+const aiKey = () => ls(AI_KEY);
+const aiProvider = () => ls(PROVIDER_KEY) || (!aiKey() && ls(GEMINI_KEY) ? "gemini" : (aiKey() ? "claude" : "gemini"));
+const geminiModel = () => ls(GEMINI_MODEL_KEY) || "gemini-flash-latest";
+const hasAiKey = () => (aiProvider() === "gemini" ? !!ls(GEMINI_KEY) : !!aiKey());
 
 function orderPrompt() {
   const m = catById();
@@ -1372,21 +1380,45 @@ async function imageToBase64(file) {
   return { data: c.toDataURL("image/jpeg", 0.88).split(",")[1], mime: "image/jpeg" };
 }
 
-async function readOrder(file) {
+/** Wysyła obraz/PDF z poleceniem do wybranego dostawcy i zwraca tekst odpowiedzi. */
+async function askAi(data, mime, prompt) {
+  if (aiProvider() === "gemini") {
+    const key = ls(GEMINI_KEY);
+    if (!key) throw new Error("Brak klucza Gemini – wpisz go poniżej.");
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel())}:generateContent`, {
+      method: "POST",
+      headers: { "x-goog-api-key": key, "content-type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ inline_data: { mime_type: mime, data } }, { text: prompt }] }],
+        generationConfig: { responseMimeType: "application/json", temperature: 0 },
+      }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Odczyt Gemini: błąd ${res.status} ${json?.error?.message || ""}`);
+    return (json.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
+  }
   const key = aiKey();
-  if (!key) throw new Error("Brak klucza API – wpisz go poniżej.");
-  const { data, mime } = await imageToBase64(file);
+  if (!key) throw new Error("Brak klucza Claude – wpisz go poniżej.");
   const block = { type: mime === "application/pdf" ? "document" : "image", source: { type: "base64", media_type: mime, data } };
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json",
       "anthropic-dangerous-direct-browser-access": "true" },
-    body: JSON.stringify({ model: AI_MODEL, max_tokens: 4000,
-      messages: [{ role: "user", content: [block, { type: "text", text: orderPrompt() }] }] }),
+    body: JSON.stringify({ model: AI_MODEL, max_tokens: 4000, messages: [{ role: "user", content: [block, { type: "text", text: prompt }] }] }),
   });
   const json = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`Odczyt AI: błąd ${res.status} ${json?.error?.message || ""}`);
-  const text = (json.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
+  return (json.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
+}
+
+async function readOrder(file) {
+  if (!hasAiKey()) throw new Error("Brak klucza AI – wpisz go poniżej.");
+  const { data, mime } = await imageToBase64(file);
+  const text = await askAi(data, mime, orderPrompt());
+  return parseOrder(text);
+}
+
+function parseOrder(text) {
   const a = text.indexOf("{"), b = text.lastIndexOf("}");
   if (a < 0 || b <= a) throw new Error("Odczyt AI: brak danych w odpowiedzi.");
   const o = JSON.parse(text.slice(a, b + 1));
@@ -1409,11 +1441,20 @@ function orderModal() {
   const tbody = h("tbody", {});
   const sumEl = h("b", {}, money(0));
   const fileInput = h("input", { type: "file", accept: "image/*,application/pdf", style: "display:none", onchange: (e) => e.target.files[0] && load(e.target.files[0]) });
+  const provSel = h("select", {}, [["gemini", "Google Gemini (darmowy klucz)"], ["claude", "Claude (Anthropic)"]]
+    .map(([v, l]) => h("option", { value: v, selected: aiProvider() === v }, l)));
+  const gKey = h("input", { type: "password", placeholder: "AIza…", value: ls(GEMINI_KEY) });
+  const gModel = h("input", { value: geminiModel() });
   const keyInput = h("input", { type: "password", placeholder: "sk-ant-…", value: aiKey() });
-  const keyBox = h("details", { class: "muted" }, h("summary", {}, "Klucz API Anthropic (zapisany tylko w tej przeglądarce)"),
-    h("div", { class: "form" }, field("Klucz", keyInput)),
-    h("button", { class: "btn", onclick: () => { try { localStorage.setItem(AI_KEY, keyInput.value.trim()); toast("Zapisano klucz."); } catch { toast("Nie udało się zapisać klucza."); } } }, "Zapisz klucz"));
-  if (!aiKey()) keyBox.open = true;
+  const keyBox = h("details", { class: "muted" }, h("summary", {}, "Ustawienia AI (klucze zapisane tylko w tej przeglądarce)"),
+    h("div", { class: "form" }, field("Dostawca", provSel), field("Klucz Gemini", gKey), field("Model Gemini", gModel), field("Klucz Claude", keyInput)),
+    h("p", {}, "Darmowy klucz Gemini: aistudio.google.com/apikey. Na darmowym poziomie Google może wykorzystywać przesłane obrazy do ulepszania usług."),
+    h("button", { class: "btn", onclick: () => {
+      const ok = lsSet(PROVIDER_KEY, provSel.value) && lsSet(GEMINI_KEY, gKey.value.trim())
+        && lsSet(GEMINI_MODEL_KEY, gModel.value.trim() || "gemini-flash-latest") && lsSet(AI_KEY, keyInput.value.trim());
+      toast(ok ? "Zapisano ustawienia AI." : "Nie udało się zapisać.");
+    } }, "Zapisz"));
+  if (!hasAiKey()) keyBox.open = true;
 
   const sum = () => { let t = 0; tbody.querySelectorAll("tr").forEach((tr) => { t += parseNum(tr._total.value) || 0; }); sumEl.textContent = money(t); };
   const addRow = (it = {}) => {
