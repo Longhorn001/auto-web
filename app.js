@@ -189,7 +189,7 @@ function overdueMonths() {
 // =====================================================================
 
 const VIEWS = [
-  ["dashboard", "Pulpit"], ["expenses", "Wydatki"], ["repairs", "Prace przy aucie"], ["parts", "Części"],
+  ["dashboard", "Pulpit"], ["journal", "Dziennik"], ["repairs", "Prace przy aucie"], ["parts", "Części"],
   ["fuel", "Tankowania"], ["refunds", "Zwroty"], ["allowance", "Ryczałt"], ["reminders", "Przypomnienia"], ["stats", "Statystyki"], ["settings", "Ustawienia"],
 ];
 
@@ -228,7 +228,7 @@ function render() {
     main.replaceChildren(h("h1", {}, "Brak pojazdu"), h("p", {}, "Dodaj pojazd w aplikacji na telefonie (Więcej → Pojazdy)."));
     return;
   }
-  const fn = { dashboard: viewDashboard, expenses: viewExpenses, repairs: viewRepairs, parts: viewParts, fuel: viewFuel, refunds: viewRefunds, allowance: viewAllowance, reminders: viewReminders, stats: viewStats, settings: viewSettings }[state.view];
+  const fn = { dashboard: viewDashboard, journal: viewJournal, expenses: viewExpenses, repairs: viewRepairs, parts: viewParts, fuel: viewFuel, refunds: viewRefunds, allowance: viewAllowance, reminders: viewReminders, stats: viewStats, settings: viewSettings }[state.view];
   main.replaceChildren(...[].concat(fn()));
   main.scrollTop = scroll;
 }
@@ -1538,5 +1538,84 @@ function viewSettings() {
         field("Klucz Claude", cKey)),
       h("p", { class: "muted" }, "Darmowy klucz Gemini: aistudio.google.com/apikey. Na darmowym poziomie Google może wykorzystywać przesłane obrazy do ulepszania usług. Klucz Claude: platform.claude.com/settings/keys (płatne doładowanie)."),
       h("button", { class: "btn primary", onclick: save }, "Zapisz")),
+  ];
+}
+
+// =====================================================================
+// Dziennik – wszystko, za co i kiedy zapłaciłem, w jednej osi czasu
+// =====================================================================
+const JOURNAL_FILTERS = [["", "Wszystko"], ["expense", "Wydatki"], ["work", "Prace"], ["part", "Części"], ["fuel", "Paliwo"]];
+const PART_STATUS_LABEL = { stock: "na półce", installed: "zamontowana", returned: "zwrócona" };
+
+/** Pozycje dziennika: kwota = ile wtedy wyszło z kieszeni (części z półki liczą się w dniu zakupu). */
+function journalEntries() {
+  const out = [];
+  forVehicle("expenses").forEach((e) => out.push({ type: "expense", typeLabel: "Wydatek", date: e.date, amount: e.amount || 0,
+    title: e.notes || catPath(e.categoryId) || "Wydatek", sub: [catPath(e.categoryId), e.vendor].filter(Boolean).join(" · "), note: "",
+    open: () => expenseModal(e) }));
+  forVehicle("repairs").forEach((r) => {
+    const own = (r.items || []).filter((i) => i.type === "own").reduce((s, i) => s + (Number(i.quantity) || 0) * (Number(i.unitPrice) || 0), 0);
+    const total = repairTotal(r);
+    out.push({ type: "work", typeLabel: KIND_LABEL[r.kind] || "Naprawa", date: r.date, amount: total - own,
+      title: r.description || KIND_LABEL[r.kind] || "Praca", sub: r.doneBySelf ? "samodzielnie" : (r.workshop || "warsztat"),
+      note: own > 0.004 ? `w tym części z półki ${money(own)} (kupione wcześniej) · koszt pracy ${money(total)}` : (r.draft ? "do uzupełnienia" : ""),
+      open: () => { state.view = "repairs"; state.ui.repairs = { ...(state.ui.repairs || {}), kind: "", id: r.id, draft: null }; render(); } });
+  });
+  forVehicle("parts").forEach((p) => out.push({ type: "part", typeLabel: "Część", date: p.date,
+    amount: p.status === "returned" ? 0 : (p.price || 0),
+    title: p.name + (p.quantity && p.quantity !== 1 ? ` × ${plain(p.quantity, Number.isInteger(p.quantity) ? 0 : 2)}` : ""),
+    sub: [p.partNumber, p.vendor].filter(Boolean).join(" · "), note: PART_STATUS_LABEL[p.status] || "", open: () => partModal(p) }));
+  forVehicle("fuel").forEach((f) => out.push({ type: "fuel", typeLabel: "Tankowanie", date: f.date, amount: f.total || 0,
+    title: `Tankowanie ${plain(f.liters)} l`, sub: [f.station, `${plain(f.odometer, 0)} km`].filter(Boolean).join(" · "),
+    note: REFUND_LABEL[f.refundStatus] || "", open: () => fuelModal(f) }));
+  return out;
+}
+
+function viewJournal() {
+  const ui = (state.ui.journal ||= { filter: "", year: "" });
+  const chips = h("div", { class: "toolbar" }, JOURNAL_FILTERS.map(([k, l]) =>
+    h("button", { class: "btn" + (ui.filter === k ? " primary" : ""), onclick: () => { ui.filter = k; render(); } }, l)));
+  // Same wydatki: pełny widok z zaznaczaniem, zmianą kategorii i przenoszeniem.
+  if (ui.filter === "expense") { const v = viewExpenses(); v[0] = h("h1", {}, "Dziennik"); v.splice(1, 0, chips); return v; }
+
+  const all = journalEntries().filter((e) => !ui.filter || e.type === ui.filter);
+  const years = [...new Set(all.map((e) => monthKey(e.date).slice(0, 4)))].sort().reverse();
+  const cols = [
+    { label: "Data", sort: (e) => e.date, date: true }, { label: "Rodzaj", sort: (e) => e.typeLabel },
+    { label: "Opis", sort: (e) => e.title }, { label: "Kwota", sort: (e) => e.amount, num: true },
+  ];
+  const list = searchFilter("journal", all, (e) => `${e.title} ${e.sub} ${e.note} ${e.typeLabel} ${fmtDate(e.date)} ${plain(e.amount)}`)
+    .filter((e) => !ui.year || monthKey(e.date).startsWith(ui.year));
+  const sorted = sortRows("journal", list, cols);
+  const byDate = (state.ui.sort.journal || {}).col === 0;
+  const monthSums = {};
+  list.forEach((e) => { const m = monthKey(e.date); monthSums[m] = (monthSums[m] || 0) + e.amount; });
+
+  const rows = [];
+  let lastMonth = null;
+  sorted.forEach((e) => {
+    const m = monthKey(e.date);
+    if (byDate && m !== lastMonth) {
+      lastMonth = m;
+      rows.push(h("tr", { class: "month-row" }, h("td", { colspan: 3 }, monthLabel(m)), h("td", { class: "num" }, money(monthSums[m]))));
+    }
+    rows.push(h("tr", { class: "clickable", onclick: e.open },
+      h("td", {}, fmtDate(e.date)),
+      h("td", {}, h("span", { class: "chip" + (e.type === "work" ? " accent" : "") }, e.typeLabel)),
+      h("td", {}, h("div", {}, e.title), e.sub || e.note ? h("div", { class: "muted small" }, [e.sub, e.note].filter(Boolean).join(" · ")) : null),
+      h("td", { class: "num" }, money(e.amount))));
+  });
+
+  return [h("h1", {}, "Dziennik"), chips,
+    h("div", { class: "toolbar" },
+      h("select", { onchange: (e) => { ui.year = e.target.value; render(); } },
+        h("option", { value: "" }, "Wszystkie lata"), years.map((y) => h("option", { value: y, selected: y === ui.year }, y))),
+      searchBox("journal", "Szukaj: opis, sklep, warsztat, kwota…"),
+      h("span", { class: "spacer" }),
+      h("span", { class: "muted" }, `${list.length} pozycji · wydano ${money(list.reduce((s, e) => s + e.amount, 0))}`),
+      h("button", { class: "btn primary", onclick: () => expenseModal({ vehicleId: V().id, date: todayMs(), categoryId: "", amount: null }) }, "+ Wydatek"),
+      h("button", { class: "btn", onclick: () => orderModal() }, "+ Zakupy z paragonu / zamówienia")),
+    h("p", { class: "muted" }, "Kwoty pokazują, ile i kiedy zapłaciłeś. Części z półki liczą się w dniu zakupu, a praca, w której je zamontowano, pokazuje tylko to, co dopłaciłeś wtedy."),
+    list.length ? h("div", { class: "table-wrap" }, h("table", {}, sortHead("journal", cols), h("tbody", {}, rows))) : h("div", { class: "empty" }, "Brak pozycji."),
   ];
 }
