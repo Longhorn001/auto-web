@@ -190,7 +190,7 @@ function overdueMonths() {
 
 const VIEWS = [
   ["dashboard", "Pulpit"], ["expenses", "Wydatki"], ["repairs", "Prace przy aucie"], ["parts", "Części"],
-  ["fuel", "Tankowania"], ["refunds", "Zwroty"], ["allowance", "Ryczałt"], ["reminders", "Przypomnienia"], ["stats", "Statystyki"],
+  ["fuel", "Tankowania"], ["refunds", "Zwroty"], ["allowance", "Ryczałt"], ["reminders", "Przypomnienia"], ["stats", "Statystyki"], ["settings", "Ustawienia"],
 ];
 
 let renderPending = false;
@@ -224,11 +224,11 @@ function render() {
   }, label, badges[id] ? h("span", { class: "badge" }, badges[id]) : null)));
   const main = $("#main");
   const scroll = main.scrollTop;
-  if (!v && !["allowance"].includes(state.view)) {
+  if (!v && !["allowance", "settings"].includes(state.view)) {
     main.replaceChildren(h("h1", {}, "Brak pojazdu"), h("p", {}, "Dodaj pojazd w aplikacji na telefonie (Więcej → Pojazdy)."));
     return;
   }
-  const fn = { dashboard: viewDashboard, expenses: viewExpenses, repairs: viewRepairs, parts: viewParts, fuel: viewFuel, refunds: viewRefunds, allowance: viewAllowance, reminders: viewReminders, stats: viewStats }[state.view];
+  const fn = { dashboard: viewDashboard, expenses: viewExpenses, repairs: viewRepairs, parts: viewParts, fuel: viewFuel, refunds: viewRefunds, allowance: viewAllowance, reminders: viewReminders, stats: viewStats, settings: viewSettings }[state.view];
   main.replaceChildren(...[].concat(fn()));
   main.scrollTop = scroll;
 }
@@ -1384,7 +1384,7 @@ async function imageToBase64(file) {
 async function askAi(data, mime, prompt) {
   if (aiProvider() === "gemini") {
     const key = ls(GEMINI_KEY);
-    if (!key) throw new Error("Brak klucza Gemini – wpisz go poniżej.");
+    if (!key) throw new Error("Brak klucza Gemini – wpisz go w Ustawieniach.");
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel())}:generateContent`, {
       method: "POST",
       headers: { "x-goog-api-key": key, "content-type": "application/json" },
@@ -1398,7 +1398,7 @@ async function askAi(data, mime, prompt) {
     return (json.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
   }
   const key = aiKey();
-  if (!key) throw new Error("Brak klucza Claude – wpisz go poniżej.");
+  if (!key) throw new Error("Brak klucza Claude – wpisz go w Ustawieniach.");
   const block = { type: mime === "application/pdf" ? "document" : "image", source: { type: "base64", media_type: mime, data } };
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
@@ -1412,7 +1412,7 @@ async function askAi(data, mime, prompt) {
 }
 
 async function readOrder(file) {
-  if (!hasAiKey()) throw new Error("Brak klucza AI – wpisz go poniżej.");
+  if (!hasAiKey()) throw new Error("Brak klucza AI – wpisz go w Ustawieniach.");
   const { data, mime } = await imageToBase64(file);
   const text = await askAi(data, mime, orderPrompt());
   return parseOrder(text);
@@ -1441,20 +1441,10 @@ function orderModal() {
   const tbody = h("tbody", {});
   const sumEl = h("b", {}, money(0));
   const fileInput = h("input", { type: "file", accept: "image/*,application/pdf", style: "display:none", onchange: (e) => e.target.files[0] && load(e.target.files[0]) });
-  const provSel = h("select", {}, [["gemini", "Google Gemini (darmowy klucz)"], ["claude", "Claude (Anthropic)"]]
-    .map(([v, l]) => h("option", { value: v, selected: aiProvider() === v }, l)));
-  const gKey = h("input", { type: "password", placeholder: "AIza…", value: ls(GEMINI_KEY) });
-  const gModel = h("input", { value: geminiModel() });
-  const keyInput = h("input", { type: "password", placeholder: "sk-ant-…", value: aiKey() });
-  const keyBox = h("details", { class: "muted" }, h("summary", {}, "Ustawienia AI (klucze zapisane tylko w tej przeglądarce)"),
-    h("div", { class: "form" }, field("Dostawca", provSel), field("Klucz Gemini", gKey), field("Model Gemini", gModel), field("Klucz Claude", keyInput)),
-    h("p", {}, "Darmowy klucz Gemini: aistudio.google.com/apikey. Na darmowym poziomie Google może wykorzystywać przesłane obrazy do ulepszania usług."),
-    h("button", { class: "btn", onclick: () => {
-      const ok = lsSet(PROVIDER_KEY, provSel.value) && lsSet(GEMINI_KEY, gKey.value.trim())
-        && lsSet(GEMINI_MODEL_KEY, gModel.value.trim() || "gemini-flash-latest") && lsSet(AI_KEY, keyInput.value.trim());
-      toast(ok ? "Zapisano ustawienia AI." : "Nie udało się zapisać.");
-    } }, "Zapisz"));
-  if (!hasAiKey()) keyBox.open = true;
+  let closeOrder = null;
+  const keyBox = hasAiKey() ? null : h("p", { class: "error" }, "Brak klucza AI. ",
+    h("a", { href: "#", onclick: (e) => { e.preventDefault(); closeOrder?.(); state.view = "settings"; render(); } }, "Przejdź do Ustawień"),
+    " – pozycje możesz też wpisać ręcznie.");
 
   const sum = () => { let t = 0; tbody.querySelectorAll("tr").forEach((tr) => { t += parseNum(tr._total.value) || 0; }); sumEl.textContent = money(t); };
   const addRow = (it = {}) => {
@@ -1494,7 +1484,7 @@ function orderModal() {
     ondrop: (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) load(f); } },
     h("button", { class: "btn primary", onclick: () => fileInput.click() }, "Wybierz zrzut / zdjęcie / PDF"), " albo wklej Ctrl+V", fileInput);
 
-  modal("Zakupy z paragonu lub zamówienia", h("div", {},
+  closeOrder = modal("Zakupy z paragonu lub zamówienia", h("div", {},
     drop, status, keyBox,
     h("div", { class: "form" }, field("Data zakupu", date), field("Sprzedawca / sklep", vendor)),
     h("div", { class: "table-wrap" }, h("table", { class: "order" },
@@ -1522,4 +1512,31 @@ function orderModal() {
       close();
     } }, "Zapisz wszystko"),
   ], { wide: true, onClose: () => document.removeEventListener("paste", onPaste) });
+}
+
+// =====================================================================
+// Ustawienia
+// =====================================================================
+function viewSettings() {
+  const provSel = h("select", {}, [["gemini", "Google Gemini (darmowy klucz)"], ["claude", "Claude (Anthropic)"]]
+    .map(([v, l]) => h("option", { value: v, selected: aiProvider() === v }, l)));
+  const gKey = h("input", { type: "password", placeholder: "AIza…", value: ls(GEMINI_KEY), autocomplete: "off" });
+  const gModel = h("input", { value: geminiModel() });
+  const cKey = h("input", { type: "password", placeholder: "sk-ant-…", value: aiKey(), autocomplete: "off" });
+  const save = () => {
+    const ok = lsSet(PROVIDER_KEY, provSel.value) && lsSet(GEMINI_KEY, gKey.value.trim())
+      && lsSet(GEMINI_MODEL_KEY, gModel.value.trim() || "gemini-flash-latest") && lsSet(AI_KEY, cKey.value.trim());
+    toast(ok ? "Zapisano ustawienia AI." : "Nie udało się zapisać.");
+  };
+  return [h("h1", {}, "Ustawienia"),
+    h("div", { class: "card" },
+      h("h2", {}, "Odczyt przez AI"),
+      h("p", { class: "muted" }, "Zrzuty zamówień, paragony i faktury odczytuje wybrany model. Klucze zostają tylko w tej przeglądarce – w telefonie ustawia się je osobno (Więcej → Ustawienia)."),
+      h("div", { class: "form" },
+        field("Dostawca", provSel),
+        field("Klucz Gemini", gKey), field("Model Gemini", gModel),
+        field("Klucz Claude", cKey)),
+      h("p", { class: "muted" }, "Darmowy klucz Gemini: aistudio.google.com/apikey. Na darmowym poziomie Google może wykorzystywać przesłane obrazy do ulepszania usług. Klucz Claude: platform.claude.com/settings/keys (płatne doładowanie)."),
+      h("button", { class: "btn primary", onclick: save }, "Zapisz")),
+  ];
 }
