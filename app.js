@@ -280,10 +280,10 @@ function searchFilter(id, rows, textFn) {
 // Modal
 // =====================================================================
 
-function modal(title, body, actions) {
+function modal(title, body, actions, opts = {}) {
   const back = h("div", { class: "modal-back", onclick: (e) => { if (e.target === back) close(); } });
-  const close = () => back.remove();
-  const box = h("div", { class: "modal" }, h("h2", {}, title), body, h("div", { class: "actions" }, actions(close)));
+  const close = () => { back.remove(); opts.onClose?.(); };
+  const box = h("div", { class: "modal" + (opts.wide ? " wide" : "") }, h("h2", {}, title), body, h("div", { class: "actions" }, actions(close)));
   back.append(box);
   $("#modalRoot").append(back);
   const first = box.querySelector("input, select, textarea");
@@ -477,6 +477,7 @@ function viewExpenses() {
     h("span", { class: "spacer" }),
     h("span", { class: "muted" }, `${list.length} pozycji · ${money(list.reduce((s, e) => s + e.amount, 0))}`),
     h("button", { class: "btn primary", onclick: () => expenseModal({ vehicleId: V().id, date: todayMs(), categoryId: "", amount: null }) }, "+ Wydatek"),
+    h("button", { class: "btn", onclick: () => orderModal() }, "+ Zakupy z paragonu / zamówienia"),
   );
 
   const bulk = selected.length ? h("div", { class: "toolbar panel", style: "padding:10px" },
@@ -818,7 +819,8 @@ function viewParts() {
           .map(([v, l]) => h("option", { value: v, selected: ui.status === v }, l))),
       h("span", { class: "spacer" }),
       h("span", { class: "muted" }, `${list.length} pozycji · ${money(list.filter((p) => p.status !== "returned").reduce((s, p) => s + (p.price || 0), 0))}`),
-      h("button", { class: "btn primary", onclick: () => partModal({ vehicleId: V().id, date: todayMs(), quantity: 1, categoryId: "eksploatacja", status: "stock" }) }, "+ Zakup części")),
+      h("button", { class: "btn primary", onclick: () => partModal({ vehicleId: V().id, date: todayMs(), quantity: 1, categoryId: "eksploatacja", status: "stock" }) }, "+ Zakup części"),
+      h("button", { class: "btn", onclick: () => orderModal() }, "+ Zakupy z paragonu / zamówienia")),
     selected.length ? h("div", { class: "toolbar panel", style: "padding:10px" },
       h("b", {}, `Zaznaczone: ${selected.length} · ${money(selected.reduce((s, p) => s + (p.price || 0), 0))}`),
       h("select", { onchange: (e) => { if (e.target.value) { assignParts(selected, e.target.value).then(() => toast(`Przypisano ${selected.length} części do naprawy.`)); ui.selected.clear(); } } },
@@ -1326,4 +1328,157 @@ function doneModal(r, odo) {
       close();
     } }, "Zapisz"),
   ]);
+}
+
+
+// =====================================================================
+// Zakupy z kilkoma pozycjami: zrzut zamówienia / zdjęcie paragonu → AI → części i wydatki
+// =====================================================================
+const AI_KEY = "auto.anthropicKey";
+const AI_MODEL = "claude-sonnet-5-5";
+const aiKey = () => { try { return localStorage.getItem(AI_KEY) || ""; } catch { return ""; } };
+
+function orderPrompt() {
+  const m = catById();
+  const list = state.data.categories.filter((c) => c.parentId && c.active !== false)
+    .map((c) => `${c.id} = ${m[c.parentId]?.name || ""} › ${c.name}`).join("\n");
+  return `To jest zrzut ekranu zamówienia lub koszyka ze sklepu, albo zdjęcie paragonu lub faktury za rzeczy do samochodu.
+Odczytaj wszystkie pozycje i zwróć WYŁĄCZNIE obiekt JSON (bez komentarza, bez \`\`\`):
+{"date":"RRRR-MM-DD lub null","vendor":"sprzedawca/sklep (kilku: oddziel przecinkiem)",
+"items":[{"name":"nazwa po polsku, z marką","partNumber":"numer katalogowy lub pusty","quantity":ilość,
+"total":kwota brutto za całą pozycję w zł,"categoryId":"id kategorii z listy","part":true lub false}]}
+Zasady:
+- total to cena za wszystkie sztuki danej pozycji (np. 2 × 207 zł = 414).
+- part = true dla części i materiałów do montażu lub wymiany (filtry, oleje, uszczelki, klocki, żarówki, wycieraczki);
+  part = false dla rzeczy zużywanych od razu lub niemontowanych (kosmetyki, płyn do spryskiwaczy, zapach, usługi).
+- Koszt dostawy, jeśli jest podany i niezerowy, dodaj jako osobną pozycję "Dostawa" z part = false.
+- Nie wymyślaj pozycji ani cen, których nie widać.
+Dostępne kategorie (id = nazwa):
+${list}`;
+}
+
+/** Obraz zmniejszony (dłuższy bok ≤ 2400 px) i zakodowany jako JPEG base64. */
+async function imageToBase64(file) {
+  if (file.type === "application/pdf") {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    let bin = ""; buf.forEach((b) => { bin += String.fromCharCode(b); });
+    return { data: btoa(bin), mime: "application/pdf" };
+  }
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+  return { data: c.toDataURL("image/jpeg", 0.88).split(",")[1], mime: "image/jpeg" };
+}
+
+async function readOrder(file) {
+  const key = aiKey();
+  if (!key) throw new Error("Brak klucza API – wpisz go poniżej.");
+  const { data, mime } = await imageToBase64(file);
+  const block = { type: mime === "application/pdf" ? "document" : "image", source: { type: "base64", media_type: mime, data } };
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json",
+      "anthropic-dangerous-direct-browser-access": "true" },
+    body: JSON.stringify({ model: AI_MODEL, max_tokens: 4000,
+      messages: [{ role: "user", content: [block, { type: "text", text: orderPrompt() }] }] }),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Odczyt AI: błąd ${res.status} ${json?.error?.message || ""}`);
+  const text = (json.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
+  const a = text.indexOf("{"), b = text.lastIndexOf("}");
+  if (a < 0 || b <= a) throw new Error("Odczyt AI: brak danych w odpowiedzi.");
+  const o = JSON.parse(text.slice(a, b + 1));
+  const known = new Set(state.data.categories.map((c) => c.id));
+  return {
+    date: /^\d{4}-\d{2}-\d{2}/.test(o.date || "") ? o.date.slice(0, 10) : null,
+    vendor: o.vendor && o.vendor !== "null" ? o.vendor : "",
+    items: (o.items || []).map((i) => ({
+      name: i.name || "", partNumber: i.partNumber && i.partNumber !== "null" ? i.partNumber : "",
+      quantity: Number(i.quantity) > 0 ? Number(i.quantity) : 1, total: Number(i.total) || 0,
+      categoryId: known.has(i.categoryId) ? i.categoryId : "eksploatacja", part: i.part !== false,
+    })),
+  };
+}
+
+function orderModal() {
+  const date = h("input", { type: "date", value: isoDate(todayMs()) });
+  const vendor = h("input", { placeholder: "np. Moto-Zbud (Allegro)" });
+  const status = h("p", { class: "muted" }, "Wklej zrzut (Ctrl+V), przeciągnij plik albo wybierz go z dysku.");
+  const tbody = h("tbody", {});
+  const sumEl = h("b", {}, money(0));
+  const fileInput = h("input", { type: "file", accept: "image/*,application/pdf", style: "display:none", onchange: (e) => e.target.files[0] && load(e.target.files[0]) });
+  const keyInput = h("input", { type: "password", placeholder: "sk-ant-…", value: aiKey() });
+  const keyBox = h("details", { class: "muted" }, h("summary", {}, "Klucz API Anthropic (zapisany tylko w tej przeglądarce)"),
+    h("div", { class: "form" }, field("Klucz", keyInput)),
+    h("button", { class: "btn", onclick: () => { try { localStorage.setItem(AI_KEY, keyInput.value.trim()); toast("Zapisano klucz."); } catch { toast("Nie udało się zapisać klucza."); } } }, "Zapisz klucz"));
+  if (!aiKey()) keyBox.open = true;
+
+  const sum = () => { let t = 0; tbody.querySelectorAll("tr").forEach((tr) => { t += parseNum(tr._total.value) || 0; }); sumEl.textContent = money(t); };
+  const addRow = (it = {}) => {
+    const tr = h("tr", {});
+    tr._name = h("input", { value: it.name || "", placeholder: "Nazwa" });
+    tr._nr = h("input", { value: it.partNumber || "", placeholder: "Nr kat.", style: "width:110px" });
+    tr._qty = h("input", { value: plain(it.quantity ?? 1, Number.isInteger(it.quantity ?? 1) ? 0 : 2), inputmode: "decimal", style: "width:60px" });
+    tr._total = h("input", { value: it.total ? plain(it.total) : "", inputmode: "decimal", style: "width:90px", oninput: sum });
+    tr._cat = h("select", {}, categoryOptions(it.categoryId || "eksploatacja"));
+    tr._kind = h("select", {}, h("option", { value: "part", selected: it.part !== false }, "Część (magazyn)"), h("option", { value: "expense", selected: it.part === false }, "Wydatek"));
+    tr.append(...[tr._name, tr._nr, tr._qty, tr._total, tr._cat, tr._kind].map((x) => h("td", {}, x)),
+      h("td", {}, h("button", { class: "btn", title: "Usuń", onclick: () => { tr.remove(); sum(); } }, "✕")));
+    tbody.append(tr); sum();
+  };
+  const load = async (file) => {
+    status.textContent = "Odczytuję pozycje…"; status.className = "muted";
+    try {
+      const d = await readOrder(file);
+      if (d.date) date.value = d.date;
+      if (d.vendor && !vendor.value) vendor.value = d.vendor;
+      [...tbody.querySelectorAll("tr")].forEach((tr) => { if (!tr._name.value.trim() && !tr._total.value.trim()) tr.remove(); });
+      d.items.forEach(addRow);
+      if (!tbody.children.length) addRow();
+      status.textContent = d.items.length ? `Odczytano ${d.items.length} poz. Sprawdź kategorie i kwoty, potem zapisz.` : "Nie znaleziono pozycji – dodaj je ręcznie.";
+      status.className = d.items.length ? "ok" : "muted";
+    } catch (err) { status.textContent = err.message || String(err); status.className = "error"; }
+  };
+  const onPaste = (e) => {
+    const f = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith("image/"))?.getAsFile();
+    if (f) { e.preventDefault(); load(f); }
+  };
+  document.addEventListener("paste", onPaste);
+  addRow();
+
+  const drop = h("div", { class: "dropzone",
+    ondragover: (e) => { e.preventDefault(); },
+    ondrop: (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) load(f); } },
+    h("button", { class: "btn primary", onclick: () => fileInput.click() }, "Wybierz zrzut / zdjęcie / PDF"), " albo wklej Ctrl+V", fileInput);
+
+  modal("Zakupy z paragonu lub zamówienia", h("div", {},
+    drop, status, keyBox,
+    h("div", { class: "form" }, field("Data zakupu", date), field("Sprzedawca / sklep", vendor)),
+    h("div", { class: "table-wrap" }, h("table", { class: "order" },
+      h("thead", {}, h("tr", {}, ["Nazwa", "Nr kat.", "Ilość", "Kwota razem", "Kategoria", "Zapisz jako", ""].map((t) => h("th", {}, t)))), tbody)),
+    h("p", {}, h("button", { class: "btn", onclick: () => addRow() }, "+ Dodaj pozycję"), "  Razem: ", sumEl),
+    h("p", { class: "muted" }, "Część trafia do magazynu – przy montażu przypiszesz ją do pracy. Wydatek to rzecz zużyta od razu."),
+  ), (close) => [
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: async () => {
+      const rows = [...tbody.querySelectorAll("tr")].filter((tr) => tr._name.value.trim() || tr._total.value.trim());
+      if (!rows.length) { toast("Brak pozycji."); return; }
+      if (rows.some((tr) => !tr._name.value.trim() || parseNum(tr._total.value) === null)) { toast("Każda pozycja musi mieć nazwę i kwotę."); return; }
+      const b = writeBatch(db); const d = parseIso(date.value); const v = vendor.value.trim();
+      rows.forEach((tr) => {
+        const total = parseNum(tr._total.value); const qty = parseNum(tr._qty.value) || 1;
+        if (tr._kind.value === "part") {
+          b.set(userDoc("parts", newId()), { vehicleId: V().id, date: d, name: tr._name.value.trim(), partNumber: tr._nr.value.trim(),
+            quantity: qty, price: total, vendor: v, categoryId: tr._cat.value, status: "stock", repairId: null, notes: "" });
+        } else {
+          const note = [tr._name.value.trim() + (qty !== 1 ? ` × ${plain(qty, 0)}` : ""), tr._nr.value.trim()].filter(Boolean).join(" · ");
+          b.set(userDoc("expenses", newId()), expenseData({ vehicleId: V().id, date: d, categoryId: tr._cat.value, amount: total, vendor: v, odometer: null, notes: note }));
+        }
+      });
+      await b.commit().then(() => toast(`Zapisano ${rows.length} poz.`)).catch(log("order"));
+      close();
+    } }, "Zapisz wszystko"),
+  ], { wide: true, onClose: () => document.removeEventListener("paste", onPaste) });
 }

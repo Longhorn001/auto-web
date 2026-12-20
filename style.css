@@ -81,3 +81,10 @@ td input, td select { width: 100%; }
 .empty { color: var(--muted); padding: 24px; text-align: center; }
 th.sortable { cursor: pointer; user-select: none; }
 th.sortable:hover { color: var(--ink); }
+
+.modal.wide { width: min(1040px, 96vw); }
+.dropzone { border: 2px dashed #d9d9d9; border-radius: 14px; padding: 16px; text-align: center; color: var(--muted); margin-bottom: 8px; }
+.table-wrap { overflow-x: auto; }
+table.order input, table.order select { width: 100%; box-sizing: border-box; }
+table.order td { padding: 3px; vertical-align: middle; }
+p.ok { color: #2E9E4F; } p.error { color: #C62F28; }
