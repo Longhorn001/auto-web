@@ -427,10 +427,16 @@ function viewDashboard() {
     }));
   });
 
+  const monthOf = (m) => costs.filter((c) => monthKey(c.date) === m).reduce((s, c) => s + c.amount, 0);
+  const prevMonths = []; for (let i = 1; i <= 11; i++) prevMonths.push(monthOf(addMonth(thisMonth, -i)));
+  const firstCard = card(monthLabel(thisMonth), money(monthSum), "koszty w tym miesiącu");
+  firstCard.classList.add("has-pig");
+  firstCard.append(pigMascot(pigMood(monthSum, prevMonths)));
+
   return [
     h("h1", {}, v.name || "Pulpit"),
-    h("div", { class: "cards" },
-      card(monthLabel(thisMonth), money(monthSum), "koszty w tym miesiącu"),
+    h("div", { class: "cards pig-cards" },
+      firstCard,
       card(`Rok ${year}`, money(yearSum), "koszty od początku roku"),
       card("Przebieg", lastOdo ? num(lastOdo, 0) + " km" : "—", "ostatni zapisany"),
       card("Spalanie", cons.avg ? num(cons.avg) + " l/100" : "—", cons.distance ? `na ${num(cons.distance, 0)} km` : ""),
@@ -440,6 +446,65 @@ function viewDashboard() {
       h("div", { class: "panel" }, h("h2", {}, "Koszty – ostatnie 12 miesięcy"), box),
     ),
   ];
+}
+
+// =====================================================================
+// Maskotka – świnka zerka zza karty kosztów miesiąca
+// =====================================================================
+const PIG_LINES = {
+  happy: ["Tak trzymać, skarbonka oddycha!", "Taniej niż zwykle. Brawo!", "Chrum! Jest dobrze.", "Portfel mówi: dziękuję.", "Spokojny miesiąc. Oby tak dalej."],
+  worried: ["Bywało gorzej. Chyba.", "Każda naprawa to inwestycja w spokój.", "Ja też zamykam oczy…", "Spokojnie, Volvo jest tego warte!", "Głęboki wdech. Chrum."],
+  shocked: ["Rekord miesiąca… oddychaj!", "Skarbonka bez dna, mówiłam!", "Za to jaki komfort jazdy!", "Najdroższy miesiąc. Ale już za nami.", "Chrum?! Tyle?"],
+};
+
+function pigMood(current, previous) {
+  const past = previous.filter((x) => x > 0);
+  if (current <= 0 || !past.length) return "happy";
+  if (current > Math.max(...past)) return "shocked";
+  return current > (past.reduce((a, b) => a + b, 0) / past.length) * 1.2 ? "worried" : "happy";
+}
+
+function pigSvg(mood) {
+  const R = "#E8453C", RD = "#C62F28", K = "#2B2B2B", T = "#8EC9F0";
+  let face = "";
+  if (mood === "happy") face = `<path d="M50 81 Q60 90 70 81" fill="none" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/>`;
+  else if (mood === "worried") face = `<path d="M34 33 L50 37 M86 33 L70 37" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/><path d="M52 85 Q60 80 68 85" fill="none" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/><path d="M103 28 Q109 38 103 42 Q97 38 103 28 Z" fill="${T}"/>`;
+  else face = `<path d="M34 30 Q44 24 52 30 M68 30 Q76 24 86 30" fill="none" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/><ellipse cx="60" cy="85" rx="5" ry="6" fill="${K}"/><path d="M37 56 Q35 66 38 72 M83 56 Q85 66 82 72" fill="none" stroke="${T}" stroke-width="3" stroke-linecap="round"/>`;
+  const hoof = (x) => `<rect x="${x}" y="80" width="22" height="13" rx="6" fill="${R}"/><rect x="${x}" y="88" width="22" height="5" rx="2.5" fill="${K}"/>`;
+  return `<svg viewBox="0 0 120 96" width="84" height="67" aria-hidden="true">
+<defs><clipPath id="pigClip"><rect x="0" y="0" width="120" height="83.3"/></clipPath></defs>
+<g clip-path="url(#pigClip)">
+<path d="M24 34 L28 4 L50 24 Z" fill="${R}"/><path d="M29 26 L31 12 L42 22 Z" fill="${RD}"/>
+<path d="M96 34 L92 4 L70 24 Z" fill="${R}"/><path d="M91 26 L89 12 L78 22 Z" fill="${RD}"/>
+<ellipse cx="60" cy="54" rx="42" ry="35" fill="${R}"/><rect x="50" y="22" width="20" height="4.5" rx="2.2" fill="${K}"/>
+<circle cx="31" cy="66" r="7" fill="#F7B5B0" opacity=".7"/><circle cx="89" cy="66" r="7" fill="#F7B5B0" opacity=".7"/>
+<circle cx="44" cy="46" r="10" fill="#fff"/><circle cx="76" cy="46" r="10" fill="#fff"/>
+<circle cx="44" cy="49" r="5" fill="${K}"/><circle cx="76" cy="49" r="5" fill="${K}"/>
+<circle cx="45.6" cy="47.4" r="1.6" fill="#fff"/><circle cx="77.6" cy="47.4" r="1.6" fill="#fff"/>
+<ellipse cx="60" cy="68" rx="16" ry="11" fill="#F4A29C"/><ellipse cx="54" cy="68" rx="2.6" ry="3.6" fill="${RD}"/><ellipse cx="66" cy="68" rx="2.6" ry="3.6" fill="${RD}"/>
+${face}</g>${hoof(22)}${hoof(76)}</svg>`;
+}
+
+function pigMascot(mood) {
+  const lines = PIG_LINES[mood];
+  let idx = Math.floor(Math.random() * lines.length);
+  let timer = null;
+  const bubble = h("div", { class: "pig-bubble" });
+  const pig = h("button", { class: "pig", title: "Chrum!", "aria-label": "Maskotka – pokaż tekst" });
+  pig.innerHTML = pigSvg(mood);
+  const show = () => {
+    bubble.textContent = lines[idx];
+    bubble.classList.add("on");
+    clearTimeout(timer);
+    timer = setTimeout(() => bubble.classList.remove("on"), 5000);
+  };
+  pig.addEventListener("click", () => {
+    let n = idx;
+    while (lines.length > 1 && n === idx) n = Math.floor(Math.random() * lines.length);
+    idx = n; show();
+  });
+  setTimeout(show, 600);
+  return h("div", { class: "pig-wrap" }, bubble, pig);
 }
 
 function card(label, value, sub) {

@@ -93,3 +93,14 @@ tr.month-row td { background: #f2f2f2; font-weight: 700; color: #3D3D3D; }
 .small { font-size: 12px; }
 .chip.income { background: #dff3e6; color: #1f7a3c; }
 td.ok, span.ok { color: #2E9E4F; }
+
+/* Maskotka – świnka zza karty */
+.cards.pig-cards { margin-top: 44px; }
+.card.has-pig { position: relative; }
+.pig-wrap { position: absolute; right: 18px; top: -58px; display: flex; align-items: flex-start; gap: 6px; pointer-events: none; }
+.pig { pointer-events: auto; background: none; border: 0; padding: 0; cursor: pointer; line-height: 0; }
+.pig:hover svg { transform: translateY(-2px); }
+.pig svg { transition: transform .15s; display: block; }
+.pig-bubble { position: relative; margin-top: 4px; max-width: 220px; background: #fff; color: #1f1f1f; font-size: 13px; line-height: 1.35; padding: 8px 12px; border-radius: 14px; box-shadow: 0 2px 8px rgba(0,0,0,.12); opacity: 0; transform: scale(.85); transform-origin: right center; transition: opacity .25s, transform .25s; white-space: normal; }
+.pig-bubble.on { opacity: 1; transform: none; }
+.pig-bubble::after { content: ""; position: absolute; right: -7px; top: 50%; margin-top: -6px; border: 6px solid transparent; border-left: 8px solid #fff; border-right: 0; }
