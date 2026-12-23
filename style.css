@@ -104,3 +104,6 @@ td.ok, span.ok { color: #2E9E4F; }
 .pig-bubble { position: relative; margin-top: 4px; max-width: 220px; background: #fff; color: #1f1f1f; font-size: 13px; line-height: 1.35; padding: 8px 12px; border-radius: 14px; box-shadow: 0 2px 8px rgba(0,0,0,.12); opacity: 0; transform: scale(.85); transform-origin: right center; transition: opacity .25s, transform .25s; white-space: normal; }
 .pig-bubble.on { opacity: 1; transform: none; }
 .pig-bubble::after { content: ""; position: absolute; right: -7px; top: 50%; margin-top: -6px; border: 6px solid transparent; border-left: 8px solid #fff; border-right: 0; }
+.pig-toast { position: fixed; top: 16px; right: 16px; z-index: 30; display: flex; align-items: flex-start; gap: 6px; opacity: 0; transform: translateX(30px); transition: opacity .25s, transform .25s; }
+.pig-toast.on { opacity: 1; transform: none; }
+.pig-toast .pig-bubble { margin-top: 6px; }

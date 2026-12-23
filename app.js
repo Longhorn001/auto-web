@@ -220,7 +220,7 @@ function render() {
     reminders: reminderList().filter((x) => x.info.state === "overdue" || x.info.state === "soon").length,
   };
   $("#nav").replaceChildren(...VIEWS.map(([id, label]) => h("a", {
-    class: state.view === id ? "active" : "", onclick: () => { state.view = id; render(); },
+    class: state.view === id ? "active" : "", onclick: () => { state.view = id; if (id === "dashboard") state.pigShown = false; render(); },
   }, label, badges[id] ? h("span", { class: "badge" }, badges[id]) : null)));
   const main = $("#main");
   const scroll = main.scrollTop;
@@ -431,7 +431,8 @@ function viewDashboard() {
   const prevMonths = []; for (let i = 1; i <= 11; i++) prevMonths.push(monthOf(addMonth(thisMonth, -i)));
   const firstCard = card(monthLabel(thisMonth), money(monthSum), "koszty w tym miesiącu");
   firstCard.classList.add("has-pig");
-  firstCard.append(pigMascot(pigMood(monthSum, prevMonths)));
+  pigMoodNow = pigMood(monthSum, prevMonths);
+  firstCard.append(pigMascot(pigMoodNow, pigNotes(lastOdo)));
 
   return [
     h("h1", {}, v.name || "Pulpit"),
@@ -453,9 +454,68 @@ function viewDashboard() {
 // =====================================================================
 const PIG_LINES = {
   happy: ["Tak trzymać, skarbonka oddycha!", "Taniej niż zwykle. Brawo!", "Chrum! Jest dobrze.", "Portfel mówi: dziękuję.", "Spokojny miesiąc. Oby tak dalej."],
-  worried: ["Bywało gorzej. Chyba.", "Każda naprawa to inwestycja w spokój.", "Ja też zamykam oczy…", "Spokojnie, Volvo jest tego warte!", "Głęboki wdech. Chrum."],
+  worried: ["Bywało gorzej. Chyba.", "Każda naprawa to inwestycja w spokój.", "Ja też zamykam oczy…", "Spokojnie, {car} jest tego warte!", "Głęboki wdech. Chrum."],
   shocked: ["Rekord miesiąca… oddychaj!", "Skarbonka bez dna, mówiłam!", "Za to jaki komfort jazdy!", "Najdroższy miesiąc. Ale już za nami.", "Chrum?! Tyle?"],
 };
+
+const PIG_TALK = "auto.pigTalk";
+const pigTalk = () => { const v = Number(ls(PIG_TALK)); return ls(PIG_TALK) === "" ? 2 : (Number.isFinite(v) ? v : 2); };
+const carName = () => (V() && V().name) || "auto";
+let pigMoodNow = "happy";
+
+/** Reakcja świnki po zapisie – wyskakuje w prawym górnym rogu. */
+function pigSay(text) {
+  if (pigTalk() < 1) return;
+  if (Array.isArray(text)) text = text[Math.floor(Math.random() * text.length)];
+  document.querySelectorAll(".pig-toast").forEach((x) => x.remove());
+  const bubble = h("div", { class: "pig-bubble on" }, text);
+  const face = h("button", { class: "pig", "aria-label": "Zamknij" });
+  face.innerHTML = pigSvg(pigMoodNow, true);
+  const t = h("div", { class: "pig-toast" }, bubble, face);
+  face.addEventListener("click", () => t.remove());
+  document.body.append(t);
+  setTimeout(() => t.classList.add("on"), 20);
+  setTimeout(() => { t.classList.remove("on"); setTimeout(() => t.remove(), 300); }, 4800);
+}
+
+function pigFuel(entry) {
+  const others = forVehicle("fuel");
+  const c = consumption([...others, entry]).per[entry.id];
+  const avg = consumption(others).avg;
+  const car = carName();
+  if (c == null) pigSay(`Zatankowane! ${num(entry.liters)} l i jedziemy dalej.`);
+  else if (!avg) pigSay(`${num(c)} l/100 km. Zapamiętam na przyszłość!`);
+  else if (c <= avg * 0.95) pigSay(`${num(c)} l/100 – ${car} dziś łaskawe!`);
+  else if (c >= avg * 1.1) pigSay(`Ciężka noga? ${num(c)} l/100…`);
+  else pigSay(`${num(c)} l/100 – w normie. Chrum!`);
+}
+
+const pigInvoices = (n) => n === 1 ? "1 fakturę" : (n % 10 >= 2 && n % 10 <= 4 && !(n % 100 >= 12 && n % 100 <= 14)) ? `${n} faktury` : `${n} faktur`;
+
+/** Sprawy do załatwienia i okazje – świnka mówi o nich najpierw. */
+function pigNotes(odo) {
+  const notes = [];
+  const v = V() || {};
+  const today = new Date(todayMs());
+  const days = (ms) => Math.round((ms - todayMs()) / DAY);
+  const over = overdueMonths();
+  if (over.length) notes.push(`Pracodawca coś Ci wisi – pobierz ryczałt za ${monthLabel(over[0]).toLowerCase()}!`);
+  const pending = forVehicle("fuel").filter((f) => f.refundStatus === "pending");
+  if (pending.length) notes.push(`Masz ${pigInvoices(pending.length)} w kieszeni. Oddaj, zanim się zgubią!`);
+  if (v.insuranceUntil) { const d = days(v.insuranceUntil); if (d < 0) notes.push("OC wygasło! Nie wyjeżdżaj bez polisy."); else if (d <= 30) notes.push(`OC kończy się za ${d} dni – czas porównać oferty!`); }
+  if (v.inspectionUntil) { const d = days(v.inspectionUntil); if (d < 0) notes.push("Przegląd techniczny po terminie! Szybko na stację."); else if (d <= 30) notes.push(`Przegląd techniczny za ${d} dni. Umówić się?`); }
+  reminderList().forEach((x) => {
+    if (x.info.state === "overdue") notes.push(`${x.r.title}: ${x.info.text}! Nie odkładaj tego.`);
+    else if (x.info.state === "soon") notes.push(`Zbliża się: ${x.r.title} (${x.info.text}). Umówić się?`);
+  });
+  if (odo >= 10000 && odo % 10000 < 1000) notes.push(`${num(Math.floor(odo / 10000) * 10000, 0)} km! Gratulacje dla ${carName()}.`);
+  const m = today.getUTCMonth() + 1, d = today.getUTCDate();
+  if (m === 12 && d >= 20 && d <= 26) notes.push("Wesołych Świąt! Niech Mikołaj nie przyniesie rachunku z warsztatu.");
+  else if ((m === 12 && d === 31) || (m === 1 && d <= 3)) notes.push("Szczęśliwego Nowego Roku! Oby tańszego w serwisie.");
+  else if ((m === 10 && d >= 15) || (m === 11 && d <= 15)) notes.push("Czas na zimówki! Poniżej 7°C letnie już nie trzymają.");
+  else if ((m === 3 && d >= 25) || m === 4) notes.push("Czas na letnie opony! Zimówki zasłużyły na odpoczynek.");
+  return notes;
+}
 
 function pigMood(current, previous) {
   const past = previous.filter((x) => x > 0);
@@ -464,17 +524,9 @@ function pigMood(current, previous) {
   return current > (past.reduce((a, b) => a + b, 0) / past.length) * 1.2 ? "worried" : "happy";
 }
 
-function pigSvg(mood) {
-  const R = "#E8453C", RD = "#C62F28", K = "#2B2B2B", T = "#8EC9F0";
-  let face = "";
-  if (mood === "happy") face = `<path d="M50 81 Q60 90 70 81" fill="none" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/>`;
-  else if (mood === "worried") face = `<path d="M34 33 L50 37 M86 33 L70 37" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/><path d="M52 85 Q60 80 68 85" fill="none" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/><path d="M103 28 Q109 38 103 42 Q97 38 103 28 Z" fill="${T}"/>`;
-  else face = `<path d="M34 30 Q44 24 52 30 M68 30 Q76 24 86 30" fill="none" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/><ellipse cx="60" cy="85" rx="5" ry="6" fill="${K}"/><path d="M37 56 Q35 66 38 72 M83 56 Q85 66 82 72" fill="none" stroke="${T}" stroke-width="3" stroke-linecap="round"/>`;
-  const hoof = (x) => `<rect x="${x}" y="80" width="22" height="13" rx="6" fill="${R}"/><rect x="${x}" y="88" width="22" height="5" rx="2.5" fill="${K}"/>`;
-  return `<svg viewBox="0 0 120 96" width="84" height="67" aria-hidden="true">
-<defs><clipPath id="pigClip"><rect x="0" y="0" width="120" height="83.3"/></clipPath></defs>
-<g clip-path="url(#pigClip)">
-<path d="M24 34 L28 4 L50 24 Z" fill="${R}"/><path d="M29 26 L31 12 L42 22 Z" fill="${RD}"/>
+function pigHeadSvg(face) {
+  const R = "#E8453C", RD = "#C62F28", K = "#2B2B2B";
+  return `<path d="M24 34 L28 4 L50 24 Z" fill="${R}"/><path d="M29 26 L31 12 L42 22 Z" fill="${RD}"/>
 <path d="M96 34 L92 4 L70 24 Z" fill="${R}"/><path d="M91 26 L89 12 L78 22 Z" fill="${RD}"/>
 <ellipse cx="60" cy="54" rx="42" ry="35" fill="${R}"/><rect x="50" y="22" width="20" height="4.5" rx="2.2" fill="${K}"/>
 <circle cx="31" cy="66" r="7" fill="#F7B5B0" opacity=".7"/><circle cx="89" cy="66" r="7" fill="#F7B5B0" opacity=".7"/>
@@ -482,28 +534,45 @@ function pigSvg(mood) {
 <circle cx="44" cy="49" r="5" fill="${K}"/><circle cx="76" cy="49" r="5" fill="${K}"/>
 <circle cx="45.6" cy="47.4" r="1.6" fill="#fff"/><circle cx="77.6" cy="47.4" r="1.6" fill="#fff"/>
 <ellipse cx="60" cy="68" rx="16" ry="11" fill="#F4A29C"/><ellipse cx="54" cy="68" rx="2.6" ry="3.6" fill="${RD}"/><ellipse cx="66" cy="68" rx="2.6" ry="3.6" fill="${RD}"/>
-${face}</g>${hoof(22)}${hoof(76)}</svg>`;
+${face}`;
 }
 
-function pigMascot(mood) {
-  const lines = PIG_LINES[mood];
-  let idx = Math.floor(Math.random() * lines.length);
+function pigSvg(mood, full = false) {
+  const R = "#E8453C", K = "#2B2B2B", T = "#8EC9F0";
+  let face = "";
+  if (mood === "happy") face = `<path d="M50 81 Q60 90 70 81" fill="none" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/>`;
+  else if (mood === "worried") face = `<path d="M34 33 L50 37 M86 33 L70 37" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/><path d="M52 85 Q60 80 68 85" fill="none" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/><path d="M103 28 Q109 38 103 42 Q97 38 103 28 Z" fill="${T}"/>`;
+  else face = `<path d="M34 30 Q44 24 52 30 M68 30 Q76 24 86 30" fill="none" stroke="${K}" stroke-width="2.8" stroke-linecap="round"/><ellipse cx="60" cy="85" rx="5" ry="6" fill="${K}"/><path d="M37 56 Q35 66 38 72 M83 56 Q85 66 82 72" fill="none" stroke="${T}" stroke-width="3" stroke-linecap="round"/>`;
+  if (full) return `<svg viewBox="0 0 120 92" width="60" height="46" aria-hidden="true">${pigHeadSvg(face)}</svg>`;
+  const hoof = (x) => `<rect x="${x}" y="80" width="22" height="13" rx="6" fill="${R}"/><rect x="${x}" y="88" width="22" height="5" rx="2.5" fill="${K}"/>`;
+  return `<svg viewBox="0 0 120 96" width="84" height="67" aria-hidden="true">
+<defs><clipPath id="pigClip"><rect x="0" y="0" width="120" height="83.3"/></clipPath></defs>
+<g clip-path="url(#pigClip)">${pigHeadSvg(face)}</g>${hoof(22)}${hoof(76)}</svg>`;
+}
+
+function pigMascot(mood, notes) {
+  const car = carName();
+  const quips = PIG_LINES[mood].map((x) => x.replace("{car}", car)).sort(() => Math.random() - 0.5);
+  const pool = [...notes, ...quips];
+  const talk = pigTalk();
+  let idx = -1;
   let timer = null;
   const bubble = h("div", { class: "pig-bubble" });
   const pig = h("button", { class: "pig", title: "Chrum!", "aria-label": "Maskotka – pokaż tekst" });
   pig.innerHTML = pigSvg(mood);
-  const show = () => {
-    bubble.textContent = lines[idx];
+  const show = (text) => {
+    bubble.textContent = text;
     bubble.classList.add("on");
     clearTimeout(timer);
-    timer = setTimeout(() => bubble.classList.remove("on"), 5000);
+    timer = setTimeout(() => bubble.classList.remove("on"), 5500);
   };
-  pig.addEventListener("click", () => {
-    let n = idx;
-    while (lines.length > 1 && n === idx) n = Math.floor(Math.random() * lines.length);
-    idx = n; show();
-  });
-  setTimeout(show, 600);
+  pig.addEventListener("click", () => { idx = (idx + 1) % pool.length; show(pool[idx]); });
+  const first = notes[0] || (talk >= 2 ? quips[0] : null);
+  // Dane spływają kilkoma porcjami – dymek pokazujemy po ostatnim odświeżeniu, raz na wejście na pulpit.
+  clearTimeout(state.pigTimer);
+  if (first && talk >= 1 && !state.pigShown) {
+    state.pigTimer = setTimeout(() => { state.pigShown = true; idx = pool.indexOf(first); show(first); }, 900);
+  }
   return h("div", { class: "pig-wrap" }, bubble, pig);
 }
 
@@ -575,6 +644,7 @@ function expenseData(e) {
 }
 function saveExpense(e) {
   const id = e.id || newId();
+  if (!e.id) pigSay(["Zapisane. Skarbonka zabolała, ale auto wdzięczne.", "Odnotowane! Chrum.", "Wydatek w zeszycie. Głowa do góry!"]);
   setDoc(userDoc("expenses", id), expenseData(e)).catch(log("expense"));
 }
 function bulkCategory(list, categoryId) {
@@ -693,6 +763,7 @@ function repairData(r) {
 
 function saveRepair(r, prev) {
   const id = r.id || newId();
+  if (!r.id) pigSay(["Praca zapisana. Auto wdzięczne, portfel mniej.", "Zrobione i zapisane. Jedziemy dalej!"]);
   const now = new Set((r.items || []).map((i) => i.partId).filter(Boolean));
   const before = new Set(((prev && prev.items) || []).map((i) => i.partId).filter(Boolean));
   const b = writeBatch(db);
@@ -933,6 +1004,7 @@ function partModal(p) {
         vendor: vendor.value.trim(), categoryId: cat.value, status: repairSel.value ? "installed" : status.value, repairId: p.repairId || null, notes: p.notes || "" };
       const { id: _omit, ...data } = saved;
       await setDoc(userDoc("parts", id), data).catch(log("part"));
+      if (!p.id) pigSay("Część na półce. Czeka na swój moment.");
       if ((repairSel.value || null) !== (p.repairId || null)) await assignParts([saved], repairSel.value || null, status.value === "stock" ? "stock" : status.value);
       close();
     } }, "Zapisz"),
@@ -1004,6 +1076,7 @@ function fuelModal(f) {
       if (!l || !p || !t || !o) { toast("Podaj przebieg i dwie z trzech wartości: litry, cena, kwota."); return; }
       const keep = f.refundStatus === "submitted" || f.refundStatus === "refunded";
       const status = covers.value === "me" ? "none" : keep ? f.refundStatus : "pending";
+      if (!f.id) pigFuel({ id: "__nowe", odometer: Math.round(o), liters: l, fullTank: full.checked, date: parseIso(date.value) });
       setDoc(userDoc("fuel", f.id || newId()), {
         vehicleId: f.vehicleId, date: parseIso(date.value), odometer: Math.round(o), liters: l, pricePerLiter: p, total: t,
         fullTank: full.checked, fuelType: f.fuelType || "", station: station.value.trim(), payer: "me",
@@ -1079,6 +1152,7 @@ function refundModal(s) {
       b.update(userDoc("settlements", s.id), { refunded: true, refundDate: parseIso(date.value), refundAmount: a });
       (s.fuelIds || []).forEach((id) => { if (state.data.fuel.some((f) => f.id === id)) b.update(userDoc("fuel", id), { refundStatus: "refunded" }); });
       b.commit().catch(log("refund")); close();
+      pigSay("Zwrot za paliwo wpadł. Skarbonka się uśmiecha!");
     } }, "Zapisz"),
   ]);
 }
@@ -1133,6 +1207,7 @@ function allowanceModal(m, plan) {
     h("button", { class: "btn primary", onclick: () => {
       const a = parseNum(amount.value); if (a === null) return;
       setDoc(userDoc("allowances", m), { amount: a, received: true, receivedDate: parseIso(date.value), note: note.value.trim(), notApplicable: false }).catch(log("allow"));
+      pigSay(["Chrum! Coś wpadło do skarbonki!", "Wpływ! Skarbonka się uśmiecha."]);
       close();
     } }, "Zapisz"),
   ]);
@@ -1574,6 +1649,7 @@ function orderModal() {
         }
       });
       await b.commit().then(() => toast(`Zapisano ${rows.length} poz.`)).catch(log("order"));
+       pigSay("Zakupy rozpakowane i zapisane. Chrum!");
       close();
     } }, "Zapisz wszystko"),
   ], { wide: true, onClose: () => document.removeEventListener("paste", onPaste) });
@@ -1593,7 +1669,11 @@ function viewSettings() {
       && lsSet(GEMINI_MODEL_KEY, gModel.value.trim() || "gemini-flash-latest") && lsSet(AI_KEY, cKey.value.trim());
     toast(ok ? "Zapisano ustawienia AI." : "Nie udało się zapisać.");
   };
+  const talkSel = h("select", { onchange: (ev) => { lsSet(PIG_TALK, ev.target.value); toast("Zapisano."); } },
+    [["2", "Dużo – wszystko, także żarty o kosztach"], ["1", "Mało – reakcje na zapisy i ważne sprawy"], ["0", "Wcale – tylko po kliknięciu"]]
+      .map(([v, l]) => h("option", { value: v, selected: String(pigTalk()) === v }, l)));
   return [h("h1", {}, "Ustawienia"),
+    h("div", { class: "card" }, h("h2", {}, "Świnka gada"), h("div", { class: "form" }, field("Ile mówi", talkSel))),
     h("div", { class: "card" },
       h("h2", {}, "Odczyt przez AI"),
       h("p", { class: "muted" }, "Zrzuty zamówień, paragony i faktury odczytuje wybrany model. Klucze zostają tylko w tej przeglądarce – w telefonie ustawia się je osobno (Więcej → Ustawienia)."),
