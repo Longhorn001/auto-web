@@ -904,7 +904,55 @@ function repairEditor(ui) {
 
 function partStatusText(p, repairs) {
   if (p.repairId && repairs[p.repairId]) { const r = repairs[p.repairId]; return `zamontowana ${fmtDate(r.date)}`; }
-  return p.status === "installed" ? "zamontowana" : p.status === "returned" ? "zwrócona" : "na stanie";
+  if (p.status === "used") return "zużyta" + (p.usedDate ? ` ${fmtDate(p.usedDate)}` : "");
+  if (p.status === "installed") return "zamontowana";
+  if (p.status === "returned") return "zwrócona";
+  const q = p.quantity ?? 1;
+  return q !== 1 ? `na stanie: ${plain(q, q % 1 ? 2 : 0)}` : "na stanie";
+}
+
+/**
+ * „Zużyj” bez zakładania pracy (dolewka płynu, oleju): zużyta ilość → status „zużyta”,
+ * reszta zostaje na półce jako osobna pozycja z proporcjonalną ceną.
+ */
+function usePartModal(p) {
+  const total = p.quantity ?? 1;
+  const whole = total % 1 === 0;
+  const qty = h("input", { value: total > 1 ? "1" : plain(total, whole ? 0 : 2) });
+  const date = h("input", { type: "date", value: isoDate(todayMs()) });
+  const note = h("input", { placeholder: "np. dolewka 0,5 l" });
+  const info = h("p", { class: "muted" });
+  const upd = () => {
+    const q = parseNum(qty.value);
+    info.textContent = q && q > 0 && q < total
+      ? `Na półce zostanie ${plain(total - q, 2)} za ${money((p.price || 0) / total * (total - q))}. Koszt był już policzony w dniu zakupu.`
+      : "Koszt był już policzony w dniu zakupu – nic się nie zdubluje.";
+  };
+  qty.addEventListener("input", upd); upd();
+  modal(`Zużyj: ${p.name}`, h("div", {},
+    h("p", { class: "muted" }, `Na stanie: ${plain(total, whole ? 0 : 2)} · ${money(p.price || 0)}`),
+    h("div", { class: "form" }, field(`Zużyto (z ${plain(total, whole ? 0 : 2)})`, qty), field("Data", date), field("Notatka", note)), info,
+  ), (close) => [
+    h("button", { class: "btn", onclick: close }, "Anuluj"),
+    h("button", { class: "btn primary", onclick: () => {
+      const q = Math.min(parseNum(qty.value) || 0, total);
+      if (q <= 0) return toast("Podaj ilość.");
+      const usedDate = parseIso(date.value) || todayMs();
+      const notes = [p.notes, note.value.trim() ? `zużyto: ${note.value.trim()}` : ""].filter(Boolean).join(" · ");
+      const b = writeBatch(db);
+      const { id, ...data } = p;
+      if (q >= total - 1e-6) {
+        b.set(userDoc("parts", id), { ...data, status: "used", usedDate, notes });
+      } else {
+        const usedPrice = Math.round((p.price || 0) / total * q * 100) / 100;
+        b.set(userDoc("parts", id), { ...data, quantity: q, price: usedPrice, status: "used", usedDate, notes });
+        b.set(userDoc("parts", newId()), { ...data, quantity: total - q, price: Math.round(((p.price || 0) - usedPrice) * 100) / 100,
+          status: "stock", notes: [p.notes, "Reszta z zakupu"].filter(Boolean).join(" · ") });
+      }
+      b.commit().then(() => toast(q >= total ? "Zużyte do końca." : `Na półce zostało ${plain(total - q, 2)}.`)).catch(log("usePart"));
+      close();
+    } }, "Zużyj"),
+  ]);
 }
 const repairLabel = (r) => `${fmtDate(r.date)} · ${KIND_SHORT[r.kind || "repair"].toLowerCase()} · ${r.description || r.workshop || "bez opisu"}`;
 
@@ -951,7 +999,7 @@ function viewParts() {
     h("div", { class: "toolbar" },
       searchBox("parts", "Szukaj: nazwa, nr kat., sprzedawca, naprawa…"),
       h("select", { onchange: (e) => { ui.status = e.target.value; render(); } },
-        [["", "Wszystkie"], ["stock", "Na stanie"], ["installed", "Zamontowane"], ["unassigned", `Zamontowane bez naprawy (${unassigned})`], ["returned", "Zwrócone"]]
+        [["", "Wszystkie"], ["stock", "Na stanie"], ["installed", "Zamontowane"], ["unassigned", `Zamontowane bez naprawy (${unassigned})`], ["used", "Zużyte"], ["returned", "Zwrócone"]]
           .map(([v, l]) => h("option", { value: v, selected: ui.status === v }, l))),
       h("span", { class: "spacer" }),
       h("span", { class: "muted" }, `${list.length} pozycji · ${money(list.filter((p) => p.status !== "returned").reduce((s, p) => s + (p.price || 0), 0))}`),
@@ -970,7 +1018,8 @@ function viewParts() {
       h("tbody", {}, sorted.map((p) => h("tr", { class: "clickable" + (ui.selected.has(p.id) ? " selected" : ""), onclick: () => partModal(p) },
         h("td", { onclick: (ev) => ev.stopPropagation() }, h("input", { type: "checkbox", checked: ui.selected.has(p.id), onchange: (ev) => { ev.target.checked ? ui.selected.add(p.id) : ui.selected.delete(p.id); render(); } })),
         h("td", {}, fmtDate(p.date)), h("td", {}, p.name), h("td", {}, p.partNumber || ""), h("td", {}, catPath(p.categoryId)), h("td", {}, p.vendor || ""),
-        h("td", {}, h("span", { class: "chip" + (p.status === "stock" ? " accent" : "") }, partStatusText(p, repairs))),
+        h("td", {}, h("span", { class: "chip" + (p.status === "stock" ? " accent" : "") }, partStatusText(p, repairs)),
+          p.status === "stock" ? h("button", { class: "link", style: "margin-left:8px", onclick: (ev) => { ev.stopPropagation(); usePartModal(p); } }, "Zużyj") : null),
         h("td", {}, p.repairId && repairs[p.repairId] ? h("button", { class: "link", onclick: (ev) => { ev.stopPropagation(); state.view = "repairs"; state.ui.repairs = { id: p.repairId, draft: null }; render(); } }, repairLabel(repairs[p.repairId])) : h("span", { class: "muted" }, "—")),
         h("td", { class: "num" }, money(p.price)),
       ))))) : h("div", { class: "empty" }, "Brak części."),
@@ -986,7 +1035,7 @@ function partModal(p) {
   const price = h("input", { value: p.id ? plain(p.price) : "" });
   const vendor = h("input", { value: p.vendor || "" });
   const cat = h("select", {}, categoryOptions(p.categoryId));
-  const status = h("select", {}, [["stock", "Na stanie"], ["installed", "Zamontowana"], ["returned", "Zwrócona"]].map(([v, l]) => h("option", { value: v, selected: (p.status || "stock") === v }, l)));
+  const status = h("select", {}, [["stock", "Na stanie"], ["installed", "Zamontowana"], ["used", "Zużyta"], ["returned", "Zwrócona"]].map(([v, l]) => h("option", { value: v, selected: (p.status || "stock") === v }, l)));
   const repairSel = h("select", {}, h("option", { value: "" }, "— nie przypisana —"), repairs.map((r) => h("option", { value: r.id, selected: r.id === p.repairId }, repairLabel(r))));
   modal(p.id ? "Część" : "Zakup części", h("div", {}, h("div", { class: "form" },
     field("Data zakupu", date), field("Nazwa", name), field("Nr katalogowy", nr), field("Ilość", qty), field("Kwota razem (zł)", price),
