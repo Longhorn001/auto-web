@@ -229,7 +229,7 @@ function render() {
     return;
   }
   const fn = { dashboard: viewDashboard, journal: viewJournal, expenses: viewExpenses, repairs: viewRepairs, parts: viewParts, fuel: viewFuel, refunds: viewRefunds, allowance: viewAllowance, reminders: viewReminders, stats: viewStats, settings: viewSettings }[state.view];
-  main.replaceChildren(...[].concat(fn()));
+  main.replaceChildren(...[].concat(fn()).filter((x) => x != null && x !== false));
   main.scrollTop = scroll;
 }
 
